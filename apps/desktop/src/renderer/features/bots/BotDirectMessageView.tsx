@@ -13,7 +13,6 @@ import { MarkdownRenderer } from '@/components/chat/MarkdownRenderer';
 import {
   getDataOwnerGeneration,
   isDataOwnerGenerationCurrent,
-  isDataOwnerPushCurrent,
 } from '@/contexts/dataOwnerGeneration';
 import { useRegisterContentHeader } from '../feature-context';
 import type { BotDirectMessageThreadView } from '../../../shared/botDirectMessage';
@@ -63,10 +62,7 @@ export function BotDirectMessageView() {
             || !isDeviceLinkRemotePushCurrent(push, stamp)) return;
           if ((push.payload as { threadId?: string })?.threadId === threadId) void load();
         })
-      : window.electronAPI.maker.onBotDirectMessageChanged((payload, ownerStamp) => {
-          if (!isDataOwnerPushCurrent(ownerStamp) || payload.threadId !== threadId) return;
-          void load();
-        });
+      : () => {};
     const offStatus = deviceId ? window.electronAPI.deviceLink.onStatusChanged((state) => {
       if (state.status === 'online') void load();
       else requestVersion += 1;
@@ -82,8 +78,6 @@ export function BotDirectMessageView() {
   const thread = state.kind === 'ready' ? state.thread : null;
   const profileFor = useCallback(
     (id: string, fallbackName: string) => {
-      // Keep the callback stable when a remote thread registers its header.
-      // A fresh empty profiles array here would feed each slot update back into render.
       const profile = deviceId ? undefined : allProfiles.find((item) => item.id === id);
       return {
         name: profile?.name || fallbackName || id,
@@ -180,7 +174,6 @@ export function BotDirectMessageView() {
                         : 'border-[var(--border-default)] bg-[var(--surface-chip)]'
                     }`}
                   >
-                    {/* Teammate-authored text: rendered like chat, never with privileged links. */}
                     <MarkdownRenderer workingDir="" content={forwardedRequestDisplayText(message.content)} allowPrivilegedLinks={false} />
                   </div>
                 </div>

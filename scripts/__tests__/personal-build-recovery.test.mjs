@@ -1,16 +1,16 @@
+import {preflightPersonalLauncher} from '../personal-build/startup-preflight.mjs';
+import {fileURLToPath} from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { main } from '../personal-build.mjs';
 import { RecoveryJournal, compatibility, durableWrite } from '../personal-build/recovery.mjs';
-import { readHeartbeat, acquire, validateBootstrap, validateManualUpgrade, restartWithSupervisorLock, waitForOwnedShutdown, fixedAppProcesses } from '../personal-build/automatic.mjs';
+import { blockedAutomaticCandidate, launchSelected, trial, startTrial, readHeartbeat, acquire, validateBootstrap, validateManualUpgrade, restartWithSupervisorLock, waitForOwnedShutdown, fixedAppProcesses } from '../personal-build/automatic.mjs';
 
-// Script integration: the old launcher forgot its fallback at first ready and had no durable trial
-// recovery. Real on-disk journal, separate terminating writer process, injected time (no sleeps).
-// Smallest regression: a candidate reports ready once and exits before its probation completes.
 const fixture = t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'personal-recovery-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -22,6 +22,88 @@ const fixture = t => {
   return { dir, j, good, candidate, clock: value => { now = value; } };
 };
 const evidence = { compatible: true, prepared: true, idle: true, stopped: true };
+
+test('retention inventory protects recovery versions and never deletes data', async t => {
+  const {retentionPlan}=await import('../personal-build/retention.mjs');
+  const f=fixture(t), state=path.join(f.dir,'state');
+  fs.mkdirSync(path.join(state,'automatic'),{recursive:true});
+  const good={id:'good',verified:true,directory:path.join(state,'v1','app')};
+  new RecoveryJournal(path.join(state,'automatic/journal.json')).init(good);
+  const c={name:'test',region:'global',app:{checkout:'/source'},runtime:{stateDir:state,clientDir:'/client',stagingDir:'/stage'}};
+  for(let i=1;i<=5;i++)durableWrite(path.join(state,`v${i}`,'report.json'),{
+    version:1,name:'test',region:'global',state:'checked',createdAt:`2026-01-0${i}T00:00:00Z`,directory:path.join(state,`v${i}`,'app')});
+  durableWrite(path.join(state,'automatic/candidate.json'),{directory:path.join(state,'v2','app')});
+  const plan=retentionPlan(c);
+  assert.equal(plan.dryRun,true);assert.equal(plan.deletionSupported,false);
+  assert.deepEqual(plan.entries.filter(e=>!e.keep).map(e=>path.basename(e.directory)),['v3']);
+  assert.equal(fs.existsSync(path.join(state,'v3/report.json')),true);
+  fs.writeFileSync(path.join(state,'automatic/journal.json'),'broken');
+  assert.equal(retentionPlan(c).entries.every(e=>e.keep),true);
+});
+
+test('full handoff retains its lock through install and probation, and distinguishes recovery from promotion', async t => {
+  const {prepareRuntime} = await import('../personal-build/runtime-store.mjs');
+  const {installFixedRuntime,verifyInstalledRuntime} = await import('../personal-build/fixed-install.mjs');
+  for (const failure of ['none','before-spawn','after-spawn']) {
+    const f = fixture(t), app = path.join(f.dir,'Applications','Personal.app');
+    const installOptions = {isRunning:()=>!!live,verifySignature:()=>{}};
+    const make = version => prepareRuntime({store:path.join(f.dir,'store'),inputs:{bundleId:'fixture',version},signingIdentity:'fixture',
+      build:dir=>{fs.mkdirSync(dir);fs.writeFileSync(path.join(dir,'binary'),version);},verifySignature:()=>{}});
+    const oldRuntime=make('old'), nextRuntime=make('next');
+    let live=0, tick=1000, last;
+    installFixedRuntime(oldRuntime,app,installOptions); live=42;
+    const lock=path.join(f.dir,'supervisor.lock');
+    const transaction = restartWithSupervisorLock(lock,42,{
+      prepare:()=>verifyInstalledRuntime(oldRuntime,app,()=>{}),
+      observe:()=>({pid:live || undefined,ready:!!live}),
+      stop:async pid=>{
+        let waited=0;
+        await waitForOwnedShutdown(pid,{inspect:()=>({}),runnerActive:()=>false,isAlive:()=>waited<2,
+          now:()=>waited,wait:async()=>{waited++;},timeoutMs:5});
+        live=0;
+      },
+      activate:async onVerified=>{
+        f.j.beginManual(f.candidate,{prepared:true,stopped:true,manualRequested:true,smokeVerified:true,profileVerified:true});
+        try {
+          await trial({runtime:{dataDir:path.join(f.dir,'isolated-data')},automatic:{requireRemote:true,probationSeconds:120}},f.j,f.candidate,{
+            start:(_c,_r,{beforeSpawn})=>{
+              assert.throws(()=>acquire(lock),/Already running/);
+              installFixedRuntime(nextRuntime,app,installOptions);
+              if(failure==='before-spawn')throw Error('injected before spawn');
+              beforeSpawn(); live=43;
+              return {dir:f.dir,generation:'fixture'};
+            },
+            waitReady:async()=>{if(failure==='after-spawn')throw Error('injected startup failure');return live;},
+            readHeartbeat:()=>({healthy:true}),snapshot:()=>({pid:live,ready:!!live}),
+            sleep:async ms=>{tick+=ms;f.clock(tick);assert.equal(f.j.read().good.id,'good');},
+            stopLaunch:async()=>{live=0;},
+          });
+          onVerified({releaseId:f.j.read().good.id});
+        } catch(error) {
+          if(f.j.read().phase!=='recovering')throw error;
+          await launchSelected({runtime:{dataDir:path.join(f.dir,'isolated-data')}}, f.j, {
+            snapshot:()=>({pid:undefined}),hasLaunchRunner:()=>false,verifyRelease:()=>{},
+            start:()=>{installFixedRuntime(oldRuntime,app,installOptions);live=44;return {};},
+            waitReady:async()=>live,stopLaunch:async()=>{live=0;},
+          });
+          onVerified({releaseId:f.j.read().good.id,recovered:true});
+        }
+      },record:value=>{last=value;},
+    });
+    if(failure==='after-spawn') {
+      await assert.rejects(transaction,/startup failure/);
+      assert.equal(f.j.read().phase,'blocked');assert.equal(last.verified,false);
+    } else {
+      await transaction;
+      assert.equal(f.j.read().phase,'stable');
+      assert.equal(last.phase,failure==='none'?'verified':'recovered');
+      assert.equal(last.verified,failure==='none');
+      assert.equal(f.j.read().good.id,failure==='none'?'candidate':'good');
+      verifyInstalledRuntime(failure==='none'?nextRuntime:oldRuntime,app,()=>{});
+    }
+    assert.equal(fs.existsSync(lock),false);
+  }
+});
 
 test('manual upgrade failure blocks code rollback, including interrupted trials and independent rescue', t => {
   const f = fixture(t);
@@ -52,7 +134,8 @@ test('manual reports bind checked startup to the exact baseline, candidate, prof
   const release = { id: 'new', monitorProtocol: 1, migrations: 'm' };
   const state = { phase: 'stable', good: { id: 'old', migrations: 'm' }, rejected: [] };
   const r = { kind: 'personal-manual-upgrade', checked: true, baseline: state.good, candidate: release,
-    dataDir: '/profile', region: 'global', smoke: { ready: true, releaseId: 'new' } };
+    dataDir: '/profile', region: 'global', smoke: { ready: true, releaseId: 'new' },
+    handoff: { ready: true, releaseId: 'new', baselineId: 'old' } };
   assert.equal(validateManualUpgrade(r, c, state, release), release);
   for (const change of [{ dataDir: '/other' }, { baseline: { id: 'wrong' } }, { candidate: { id: 'wrong' } },
     { checked: false }, { smoke: { ready: true, releaseId: 'wrong' } }])
@@ -155,9 +238,31 @@ test('first health bootstrap preserves the observed baseline and rejects data, r
   for (const key of ['migrations', 'runtime', 'plugins']) assert.throws(() => validateBootstrap({ ...report, candidate: { ...candidate, [key]: 'changed' } }, '/old', files), /cannot change/);
 });
 
-// Regression: an external handover quit the old app before discovering a live supervisor lock.
-// Existing journal tests start after shutdown and cannot catch this ordering/race. Script integration:
-// use real filesystem locks/receipts, injected process operations, no live Cindy profile or waits.
+test('shared upgrade rejects legacy or unsafe candidate launchers before stopping the old app', {
+  skip: process.platform !== 'darwin',
+}, async t => {
+  const f = fixture(t);
+  const scripts = path.join(f.dir, 'candidate', 'scripts');
+  fs.mkdirSync(scripts, {recursive:true});
+  const file = path.join(scripts, 'restart-desktop-remote.mjs');
+  const probe = directory => preflightPersonalLauncher(process.execPath, directory, '/fixture/Cindy Personal.app');
+  const dir = path.dirname(scripts);
+  let stopped = false;
+  for (const source of [
+    'export const legacy = true;',
+    'export const resolveDesktopLaunchPolicy = () => ({reuseTerminal:true,coldBuildTimeoutMs:600000});',
+    'export const resolveDesktopLaunchPolicy = () => ({reuseTerminal:false,coldBuildTimeoutMs:180000});',
+  ]) {
+    fs.writeFileSync(file, source);
+    await assert.rejects(restartWithSupervisorLock(path.join(f.dir, 'supervisor.lock'), 42, {
+      prepare: () => probe(dir), observe: () => ({pid:42, ready:true}), stop: () => { stopped = true; },
+      record: () => {},
+    }), /cold-start support|cold-build interval/);
+    assert.equal(stopped, false);
+  }
+  assert.equal(probe(fileURLToPath(new URL('../../', import.meta.url))).reuseTerminal, false);
+});
+
 test('manual restart keeps the old app alive on lock contention and failed preflight', async t => {
   const f = fixture(t), lock = path.join(f.dir, 'supervisor.lock');
   const phases = [], calls = [];
@@ -237,8 +342,6 @@ test('interrupted handover leaves its phase and only a terminated owner can be r
   const unlock = acquire(lock); unlock();
 });
 
-// Actual CLI dispatch/output contract: even with a checked-report argument, occupied ownership
-// produces a durable no-stop receipt, and repeating that command cannot overwrite the first result.
 test('manual-restart CLI records lock refusal and refuses reuse of an attempt receipt', { skip: process.platform !== 'darwin' }, async t => {
   const f = fixture(t), configFile = path.join(f.dir, 'config.json'), out = path.join(f.dir, 'attempt.json');
   const stateDir = path.join(f.dir, 'state'), lock = path.join(stateDir, 'automatic/supervisor.lock');
@@ -261,8 +364,6 @@ test('manual-restart CLI records lock refusal and refuses reuse of an attempt re
   }
 });
 
-// Regression: will-quit removes identity metadata before the original main PID is gone.
-// Integration seam used by stopOwned; virtual clock makes the real timeout/order observable.
 test('shutdown waits for the original PID even after instance metadata disappears', async () => {
   let tick = 0;
   await waitForOwnedShutdown(42, { inspect: () => ({}), runnerActive: () => tick < 3,
@@ -272,13 +373,181 @@ test('shutdown waits for the original PID even after instance metadata disappear
   tick = 0;
   await assert.rejects(waitForOwnedShutdown(42, { inspect: () => ({}), runnerActive: () => false,
     isAlive: () => true, now: () => tick, wait: async () => { tick++; }, timeoutMs: 3 }), /PID 42 did not exit normally/);
-  await assert.rejects(waitForOwnedShutdown(42, { inspect: () => ({unknown:true}),
-    runnerActive: () => false, isAlive: () => false }), /Process state unknown/);
 });
 
-// The fixed signed app is a macOS bundle; its ownership check only runs on darwin with POSIX paths.
+test('shutdown requires a successful scan after a transient process lookup failure', async () => {
+  let tick = 0;
+  await waitForOwnedShutdown(42, {
+    inspect: () => ({unknown: tick < 2}),
+    isAlive: () => { assert.equal(tick, 2); return false; },
+    runnerActive: () => false,
+    now: () => tick, wait: async () => { tick++; }, timeoutMs: 3,
+  });
+  assert.equal(tick, 2);
+});
+
+test('persistent scan failures stop the handover at its deadline even when the PID is gone', async () => {
+  let tick = 0;
+  await assert.rejects(waitForOwnedShutdown(42, {
+    inspect: () => ({unknown:true, reason:'ETIMEDOUT'}),
+    isAlive: () => false, runnerActive: () => false,
+    now: () => tick, wait: async () => { tick++; }, timeoutMs: 3,
+  }), /Process state unknown during shutdown of PID 42: ETIMEDOUT/);
+  assert.equal(tick, 3);
+});
+
 test('fixed app ownership matches executable paths, not mentions or nested helper apps', { skip: process.platform !== 'darwin' && 'macOS-only fixed app runtime' }, () => {
   const app = '/Users/fixture/Applications/Cindy Personal.app', exe = app + '/Contents/MacOS/Electron';
   assert.deepEqual(fixedAppProcesses(` 42 ${exe}\n43 /bin/zsh\n44 /usr/bin/grep\n45 ${exe}-other\n46 ${app}/Contents/PlugIns/Widget.appex/Contents/MacOS/Widget\n`, app), [42]);
   assert.deepEqual(fixedAppProcesses(`43 /bin/zsh -c echo ${exe}\n44 /usr/bin/grep ${exe}\n`, app), []);
+});
+
+test('only a failure before attempting spawn permits manual recovery', t => {
+  for (const attempted of [false, true]) {
+    const f = fixture(t);
+    f.j.beginManual(f.candidate, {prepared:true, stopped:true, manualRequested:true, smokeVerified:true, profileVerified:true});
+    assert.throws(() => startTrial(f.j, beforeSpawn => {
+      if (attempted) beforeSpawn();
+      throw Error('injected launch failure');
+    }), /injected/);
+    if (attempted) {
+      assert.equal(f.j.read().phase,'trial');
+      assert.equal(f.j.recoverInterrupted().phase,'blocked');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(f.dir,'known-good.json'))).rollbackSafe,false);
+    } else {
+      assert.equal(f.j.read().phase,'recovering');
+      assert.equal(f.j.read().recoveryReason,'candidate-not-launched');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(f.dir,'known-good.json'))).rollbackSafe,undefined);
+      assert.equal(f.j.finishRecovery(true).phase,'stable');
+    }
+  }
+});
+
+test('supervisor handoff binds owner and app generation and releases without stopping the app', async t=>{
+ const {publishSupervisorControl,shouldYieldSupervisor,requestSupervisorRelease}=await import('../personal-build/supervisor-handoff.mjs');
+ const f=fixture(t),lock=path.join(f.dir,'supervisor.lock'),unlock=acquire(lock);
+ const identity={appPid:42,generation:'app-generation',releaseId:'good'};
+ publishSupervisorControl(lock,identity);
+ assert.equal(shouldYieldSupervisor(lock,identity,1000),false);
+ let tick=1000;
+ const result=await requestSupervisorRelease(lock,42,{now:()=>tick,wait:async()=>{
+   assert.equal(shouldYieldSupervisor(lock,{...identity,generation:'stale'},tick),false);
+   assert.equal(shouldYieldSupervisor(lock,{...identity,appPid:43},tick),false);
+   assert.equal(shouldYieldSupervisor(lock,identity,tick),true);
+   unlock();tick+=250;
+ }});
+ assert.equal(result.released,true);
+ const nextUnlock=acquire(lock);
+ try {
+   publishSupervisorControl(lock,{...identity,appPid:43});
+   await assert.rejects(requestSupervisorRelease(lock,42),/identity changed/);
+ }finally{nextUnlock();}
+});
+
+test('supervisor handoff releases a different process lock while its owner stays alive', {timeout:5000}, async t => {
+  const { requestSupervisorRelease } = await import('../personal-build/supervisor-handoff.mjs');
+  const f = fixture(t), lock = path.join(f.dir, 'supervisor.lock');
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    const {acquire} = await import(process.argv[2]);
+    const {publishSupervisorControl,shouldYieldSupervisor} = await import(process.argv[3]);
+    const lock=process.argv[1], identity={appPid:42,generation:'test-generation',releaseId:'good'};
+    const unlock=acquire(lock); publishSupervisorControl(lock,identity);
+    process.on('message', message => {
+      if(message==='finish') { process.disconnect(); return; }
+      const yieldNow=shouldYieldSupervisor(lock,identity);
+      if(yieldNow) unlock();
+      process.send({yielded:yieldNow});
+    });
+    process.send({ready:true});
+  `, lock, new URL('../personal-build/lock.mjs', import.meta.url).href,
+  new URL('../personal-build/supervisor-handoff.mjs', import.meta.url).href],
+  { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+  const exited = once(child, 'exit');
+  t.after(async () => { if(child.exitCode===null && child.signalCode===null) child.kill(); await exited; });
+  const [ready] = await once(child, 'message');
+  assert.equal(ready.ready, true);
+  assert.throws(() => acquire(lock), /Already running/);
+  const exchange = async () => {
+    const reply = once(child, 'message'); child.send('inspect'); return (await reply)[0];
+  };
+  const result = await requestSupervisorRelease(lock, 42, { wait: exchange });
+  assert.equal(result.supervisorPid, child.pid);
+  assert.equal(result.released, true);
+  assert.equal(child.exitCode, null);
+  const nextUnlock = acquire(lock);
+  try { assert.deepEqual(await exchange(), {yielded:false}); }
+  finally { nextUnlock(); }
+  child.send('finish');
+  const [code] = await exited;
+  assert.equal(code, 0);
+});
+
+test('pre-spawn failure can be checked and retried, and recovered supervision failure stays distinct',async t=>{
+ const f=fixture(t),proof={prepared:true,stopped:true,manualRequested:true,smokeVerified:true,profileVerified:true};
+ f.j.beginManual(f.candidate,proof);f.j.rejectBeforeLaunch('TTY unavailable');f.j.finishRecovery(true);
+ assert.equal(f.j.read().rejected.length,0);
+  assert.equal(blockedAutomaticCandidate(f.j.read(),f.candidate.id),true);
+  assert.equal(blockedAutomaticCandidate(f.j.read(),'different-checked-candidate'),false);
+ f.j.beginManual(f.candidate,proof);
+ let receipt;
+ await assert.rejects(restartWithSupervisorLock(path.join(f.dir,'lock'),42,{
+   prepare:()=>{},observe:()=>({pid:receipt?.phase==='stopping'?undefined:42,ready:true}),stop:()=>{},
+   activate:verified=>{verified({recovered:true,releaseId:'good'});throw Error('supervisor I/O failed');},
+   record:r=>{receipt=r;},
+ }),/supervisor I\/O failed/);
+ assert.equal(receipt.phase,'supervision-failed');assert.equal(receipt.recovered,true);assert.equal(receipt.verified,false);
+});
+
+test('trial writes the startup resume marker, clears it on failure, and does not block launch if unwritable', async t => {
+  const f = fixture(t);
+  const proof = { prepared: true, stopped: true, manualRequested: true, smokeVerified: true, profileVerified: true };
+  const dataDir = path.join(f.dir, 'resume-data');
+  const markerFile = path.join(dataDir, 'resume-interrupted-tasks-on-startup.json');
+
+  f.j.beginManual(f.candidate, proof);
+  let tick = 1000;
+  await trial({ runtime: { dataDir }, automatic: { requireRemote: false, probationSeconds: 10 } }, f.j, f.candidate, {
+    start: (_c, _r, { beforeSpawn }) => {
+      assert.equal(fs.existsSync(markerFile), true);
+      beforeSpawn();
+      return { dir: f.dir, generation: 'ok' };
+    },
+    waitReady: async () => 51,
+    readHeartbeat: () => ({ healthy: true }),
+    snapshot: () => ({ pid: 51, ready: true }),
+    sleep: async ms => { tick += ms; f.clock(tick); },
+    stopLaunch: async () => {},
+  });
+  assert.equal(JSON.parse(fs.readFileSync(markerFile, 'utf8')).resume, true);
+
+  const fFail = fixture(t);
+  const failDataDir = path.join(fFail.dir, 'fail-data');
+  const failMarker = path.join(failDataDir, 'resume-interrupted-tasks-on-startup.json');
+  fFail.j.beginManual(fFail.candidate, proof);
+  await assert.rejects(
+    trial({ runtime: { dataDir: failDataDir }, automatic: { requireRemote: false, probationSeconds: 10 } }, fFail.j, fFail.candidate, {
+      start: () => {
+        assert.equal(fs.existsSync(failMarker), true);
+        throw Error('spawn failed');
+      },
+      stopLaunch: async () => {},
+    }),
+    /spawn failed/,
+  );
+  assert.equal(fs.existsSync(failMarker), false);
+
+  const fBlocked = fixture(t);
+  const blockedDataDir = path.join(fBlocked.dir, 'blocked-file');
+  fs.writeFileSync(blockedDataDir, 'not-a-directory');
+  fBlocked.j.beginManual(fBlocked.candidate, proof);
+  let blockedTick = 1000;
+  const result = await trial({ runtime: { dataDir: blockedDataDir }, automatic: { requireRemote: false, probationSeconds: 10 } }, fBlocked.j, fBlocked.candidate, {
+    start: (_c, _r, { beforeSpawn }) => { beforeSpawn(); return { dir: fBlocked.dir, generation: 'unwritable' }; },
+    waitReady: async () => 52,
+    readHeartbeat: () => ({ healthy: true }),
+    snapshot: () => ({ pid: 52, ready: true }),
+    sleep: async ms => { blockedTick += ms; fBlocked.clock(blockedTick); },
+    stopLaunch: async () => {},
+  });
+  assert.equal(result.pid, 52);
 });

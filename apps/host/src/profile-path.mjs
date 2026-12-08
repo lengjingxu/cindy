@@ -1,47 +1,31 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-
-/** Global is the unqualified build identity; only the CN build uses the bare product name. */
-const USER_DATA_DIR_BY_REGION = Object.freeze({
-  cn: 'Cindy',
-  global: 'CindyGlobal',
-});
+import { hostReleaseRegion } from './runtime-layout.mjs';
 
 const DB_FILE_PREFIX = 'cindy';
 
-export function resolveHostRegion(raw = process.env.CINDY_HOST_REGION) {
-  if (raw === undefined || raw === null || raw === '') return 'global';
-  if (raw === 'cn' || raw === 'global') return raw;
-  throw new Error(`CINDY_HOST_REGION must be "cn" or "global"; received ${JSON.stringify(raw)}`);
+export function resolveHostRegion(raw = process.env.CINDY_HOST_REGION, release = hostReleaseRegion()) {
+  const requested = raw === undefined || raw === null || raw === '' ? null : raw;
+  if (requested !== null && requested !== 'cn' && requested !== 'global') {
+    throw new Error(`CINDY_HOST_REGION must be "cn" or "global"; received ${JSON.stringify(raw)}`);
+  }
+  if (release === null) return requested ?? 'global';
+  if (requested !== null && requested !== release) {
+    throw new Error(`HOST_REGION_MISMATCH: this Cindy Host release is the ${release} edition, but CINDY_HOST_REGION is ${requested}. `
+      + `Install the ${requested} release, or remove CINDY_HOST_REGION (a release does not need it).`);
+  }
+  return release;
 }
 
-/**
- * Resolve the existing Desktop profile path without creating a second data root.
- * An explicit CINDY_HOST_DATA_DIR or XDT_USER_DATA_DIR keeps the current
- * userData semantics; otherwise the regional appData name is used.
- */
 export function resolveHostDataDir(options = {}) {
   const env = options.env ?? process.env;
   const explicit = env.CINDY_HOST_DATA_DIR?.trim() || env.XDT_USER_DATA_DIR?.trim();
   if (explicit) return path.resolve(explicit);
-  const appData = options.appDataDir
-    ?? env.APPDATA
-    ?? (process.platform === 'darwin'
-      ? path.join(os.homedir(), 'Library', 'Application Support')
-      : process.platform === 'win32'
-        ? path.join(os.homedir(), 'AppData', 'Roaming')
-        : path.join(env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config')));
-  return path.join(appData, USER_DATA_DIR_BY_REGION[resolveHostRegion(env.CINDY_HOST_REGION)]);
+  const appData = resolveHostAppDataDir(options);
+  return path.join(appData, 'CindyHost', resolveHostRegion(env.CINDY_HOST_REGION));
 }
 
-/**
- * Discover the owner when the caller did not name one.
- *
- * Desktop names each account database `cindy-<owner>.db`; a profile with exactly
- * one such file has an unambiguous owner. Several accounts are ambiguous, so the
- * host refuses to guess and stays uninitialized until one is supplied.
- */
 export function discoverHostOwner(userDataDir) {
   let entries;
   try {
@@ -61,11 +45,26 @@ export function discoverHostOwner(userDataDir) {
   return { ownerId: null, reason: `profile has ${owners.size} accounts; name one with CINDY_HOST_OWNER` };
 }
 
-/** Same per-owner database file naming Desktop uses. */
 export function ownerDatabasePath(userDataDir, ownerId) {
   if (typeof ownerId !== 'string' || ownerId.length === 0) throw new Error('owner id is required');
   if (ownerId === '.' || ownerId === '..' || /[\\/]/.test(ownerId)) {
     throw new Error('owner id must be a single safe path segment');
   }
   return path.join(userDataDir, `${DB_FILE_PREFIX}-${ownerId}.db`);
+}
+
+export function resolveHostAppDataDir(options = {}) {
+  const env = options.env ?? process.env;
+  const passed = env.CINDY_HOST_APP_DATA_DIR;
+  if (passed !== undefined && passed !== '') {
+    if (!path.isAbsolute(passed)) throw new Error('CINDY_HOST_APP_DATA_DIR must be an absolute directory');
+    if (!options.appDataDir) return passed;
+  }
+  return options.appDataDir
+    ?? env.APPDATA
+    ?? (process.platform === 'darwin'
+      ? path.join(os.homedir(), 'Library', 'Application Support')
+      : process.platform === 'win32'
+        ? path.join(os.homedir(), 'AppData', 'Roaming')
+        : path.join(env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config')));
 }

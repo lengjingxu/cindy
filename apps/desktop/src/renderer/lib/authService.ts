@@ -1,4 +1,8 @@
 import type { AuthFlowState } from '@cindy/auth-client';
+import {
+  readHostUnavailableReason,
+  type HostUnavailable,
+} from '../../shared/hostStartFailure';
 import type {
   DesktopAccountDeletionAvailabilityResult,
   DesktopAccountDeletionChallenge,
@@ -14,9 +18,6 @@ export type { DesktopSavedAccount } from '../../shared/authIpc';
 import type { Effort } from '@/lib/userPreferences.types';
 import { createLogger } from '@/lib/logger';
 
-/** Renderer-safe projection of the authenticated auth-server membership. */
-// role 已随 /api/user/me、/api/me 退役；isCanary 改由 main 进程从专用
-// feature-flags 端点读取，并作为 AuthState 独立字段投影，不进入 renderer User。
 export interface User {
   id: string;
   name: string;
@@ -28,10 +29,10 @@ export interface User {
   membershipRole: 'owner' | 'admin' | 'member';
   orgId: string | null;
   orgName: string | null;
-  /** 组织稳定标识(access token orgSlug claim,main 出口解码注入);个人身份或旧 token 为 null。 */
   orgSlug: string | null;
-  /** 企业 logo(auth console 组织设置上传);个人身份或未设置为 null。 */
   orgLogoUrl: string | null;
+  tapdbChargeAlias?: string;
+  tapdbUsageAlias?: string;
   passportId: string;
 }
 
@@ -40,7 +41,6 @@ export interface AuthState {
   mode: 'signed-out' | 'local' | 'cloud';
   dataOwnerId: string | null;
   ownerGeneration: number;
-  /** Main marks the transient signed-out projection while an owner boundary is pending. */
   ownerBoundaryPending?: boolean;
   canEnterApp: boolean;
   isAuthenticated: boolean;
@@ -48,8 +48,8 @@ export interface AuthState {
   deviceId: string;
   hasAccountDeletionReceipt: boolean;
   accountDeletionRestored: boolean;
-  /** 持久凭证库(safeStorage)连续多个刷新周期不可用(#1687);恢复后自动回 false。 */
   credentialStoreUnavailable: boolean;
+  hostUnavailable?: HostUnavailable;
 }
 
 export type AuthStateSource = 'initialize' | 'push' | 'snapshot';
@@ -66,7 +66,7 @@ export interface AuthService extends AuthStateObserver {
   logout(): Promise<void>;
   listAccounts(): Promise<DesktopAccountSwitcherSnapshot>;
   syncAccounts(): Promise<DesktopAccountSwitcherSnapshot>;
-  switchAccount(accountKey: string): Promise<void>;
+  switchAccount(accountKey: string, options?: { interruptConfirmed?: boolean }): Promise<void>;
   beginAddAccount(): Promise<DesktopLoginActionResult>;
   cancelAddAccount(): Promise<void>;
   enterLocalMode(): Promise<AuthState>;
@@ -97,10 +97,15 @@ function normalizeAuthState(raw: Awaited<ReturnType<typeof window.electronAPI.au
     hasAccountDeletionReceipt: raw.hasAccountDeletionReceipt === true,
     accountDeletionRestored: raw.accountDeletionRestored === true,
     credentialStoreUnavailable: raw.credentialStoreUnavailable === true,
+    ...hostUnavailableField(raw),
   };
 }
 
-/** One Main projection per renderer. Components only own their subscriptions. */
+function hostUnavailableField(raw: { hostUnavailable?: unknown }): { hostUnavailable?: HostUnavailable } {
+  const reason = readHostUnavailableReason(raw);
+  return reason ? { hostUnavailable: { reason } } : {};
+}
+
 export function createAuthService(): AuthService {
   if (rendererService) return rendererService;
   const listeners = new Set<(state: AuthState, source: AuthStateSource) => void>();
@@ -134,7 +139,8 @@ export function createAuthService(): AuthService {
         log.info('initialize requested');
         initializeTask = (async () => {
           const raw = await window.electronAPI.authInitialize();
-          if (version !== startVersion && snapshot) {
+          if (version !== startVersion && snapshot
+            && !(raw.ownerGeneration > snapshot.ownerGeneration)) {
             log.info('discarded stale initialize response');
             return snapshot;
           }
@@ -142,7 +148,6 @@ export function createAuthService(): AuthService {
           return accept(raw, 'initialize');
         })();
       }
-      // Remounts read the current projection, including recovery after an earlier failure.
       return initializeTask.then(
         (state) => snapshot ?? state,
         (error: unknown) => {
@@ -176,8 +181,10 @@ export function createAuthService(): AuthService {
       return window.electronAPI.authSyncAccounts();
     },
 
-    switchAccount(accountKey) {
-      return window.electronAPI.authSwitchAccount(accountKey);
+    switchAccount(accountKey, options) {
+      return options === undefined
+        ? window.electronAPI.authSwitchAccount(accountKey)
+        : window.electronAPI.authSwitchAccount(accountKey, options);
     },
 
     beginAddAccount() {

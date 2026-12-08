@@ -1,46 +1,22 @@
 #!/usr/bin/env node
-/**
- * Run the desktop against a cindy-host.
- *
- * This explicit developer entry reads host-endpoint.json and sets CINDY_HOST_API
- * for its desktop child. Normal desktop startup does not discover a host.
- * The wrapper starts a host when needed and reuses an existing one as-is.
- */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveHostDataDir } from '../apps/host/src/profile-path.mjs';
+import { ensureBackgroundHost, existingHost } from '../apps/host/src/background.mjs';
+import { maybeDetachDevCommandInDarwinTerminal } from './dev-terminal.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const { detached, passthrough: devHostArgs } = maybeDetachDevCommandInDarwinTerminal({
+  scriptName: 'dev:host',
+  label: 'host',
+  rootDir: repoRoot,
+  argv: process.argv.slice(2),
+});
+if (detached) process.exit(0);
 const userDataDir = resolveHostDataDir();
-const endpointFile = path.join(userDataDir, 'host-endpoint.json');
 
-function runningEndpoint() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(endpointFile, 'utf-8'));
-    if (typeof parsed?.pid !== 'number' || typeof parsed?.baseUrl !== 'string') return null;
-    process.kill(parsed.pid, 0);
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-async function waitForEndpoint(timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const endpoint = runningEndpoint();
-    if (endpoint) return endpoint;
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  return null;
-}
-
-/**
- * The host serves the real renderer bundle, and a desktop build wipes it. Build
- * it first so `pnpm dev:host` never serves a 404 to the browser client.
- */
 async function ensureRendererBundle() {
   const entry = path.join(repoRoot, 'apps/desktop/.vite/renderer/main_window/index.html');
   if (fs.existsSync(entry)) return;
@@ -56,41 +32,27 @@ async function ensureRendererBundle() {
   }
 }
 
-let host = null;
 await ensureRendererBundle();
-if (!runningEndpoint()) {
-  console.log(`[dev:host] starting cindy-host for ${userDataDir}`);
-  host = spawn(
-    process.execPath,
-    ['--import', 'tsx', '--import', './apps/host/src/loaders/register-raw.mjs', 'apps/host/src/main.ts'],
-    {
-      cwd: repoRoot,
-      stdio: 'inherit',
-      env: { ...process.env, CINDY_HOST_DATA_DIR: userDataDir },
-    },
-  );
-  const endpoint = await waitForEndpoint(15_000);
-  if (!endpoint) {
-    console.error('[dev:host] cindy-host did not publish an endpoint; stopping');
-    host.kill('SIGTERM');
-    process.exit(1);
-  }
-  console.log(`[dev:host] cindy-host ready at ${endpoint.baseUrl}`);
-}
+const host = await ensureBackgroundHost({ profile: userDataDir, command: process.execPath,
+  args: ['--import', 'tsx', '--import', './apps/host/src/loaders/register-raw.mjs', 'apps/host/src/main.ts', 'serve'],
+  cwd: repoRoot });
+console.log(`[dev:host] ${host.started ? 'started' : 'reusing'} background Host PID ${host.pid}`);
+console.log('[dev:host] Closing this desktop leaves tasks running. Use cindy-host stop to stop the backend explicitly.');
+const attached = await existingHost(userDataDir);
+if (attached?.instanceId !== host.instanceId) throw new Error('Host changed before desktop attachment; retry explicitly');
 
-const desktop = spawn(process.execPath, [process.env.npm_execpath, '--filter', 'desktop', 'dev', ...process.argv.slice(2)], {
+const desktopEnv = { ...process.env, XDT_USER_DATA_DIR: userDataDir, CINDY_HOST_API: host.baseUrl, CINDY_HOST_INSTANCE: host.instanceId };
+delete desktopEnv.CINDY_DEV_TERMINAL_SPAWNED;
+const desktop = spawn(process.execPath, [process.env.npm_execpath, '--filter', 'desktop', 'dev', ...devHostArgs], {
   cwd: repoRoot,
   stdio: 'inherit',
-  env: { ...process.env, XDT_USER_DATA_DIR: userDataDir, CINDY_HOST_API: runningEndpoint().baseUrl },
+  env: desktopEnv,
 });
 
-const shutdown = (signal) => {
-  host?.kill(signal);
-};
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => desktop.kill('SIGINT'));
+process.on('SIGTERM', () => desktop.kill('SIGTERM'));
+desktop.on('error', error => { console.error(error.message); process.exitCode = 1; });
 
 desktop.on('exit', (code) => {
-  shutdown('SIGTERM');
-  process.exit(code ?? 0);
+  process.exitCode = code ?? 1;
 });

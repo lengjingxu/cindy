@@ -5,10 +5,6 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { marked } from 'marked';
 import { PluginObserveFiles, type ObserveFileSource } from '../pluginObserveFiles.js';
 
-// Unit: public list/open contract, real temporary files. Existing observe tests
-// cover visibility, not final-answer provenance, opaque IDs or file boundaries.
-// Rule: plugin-security-and-authoring (no implicit file grant). Minimal failures:
-// a commentary link, another scope's ID, or a symlink replacing a listed file.
 let root: string;
 let source: ObserveFileSource;
 let service: PluginObserveFiles;
@@ -105,8 +101,6 @@ it('marks bounded history, oversized replies and excess links as partial', async
   expect(result.files).toHaveLength(100);
 });
 
-// Existing chat spellings must resolve through the same lexical helpers, then
-// still face the Host's stricter directory/permission checks (PR review #8628).
 it('opens canonical local media URLs, sandbox paths and line-column references', async () => {
   const absolute = path.join(root, 'report.md');
   const refs = ['xdt-file://local/?path=' + encodeURIComponent(absolute),

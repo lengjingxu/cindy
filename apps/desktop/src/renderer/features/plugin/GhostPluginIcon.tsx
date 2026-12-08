@@ -1,9 +1,4 @@
-/**
- * Shared Plugin icon renderer for catalog, detail, and composer surfaces.
- * Real package assets win; missing assets and the legacy scaffold use a theme-aware functional symbol.
- * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
- */
-
+import { ANTIGRAVITY_MARK_PATH, isAntigravityPluginId, isAntigravityPluginName } from '@cindy/maker-shared/branding';
 import {
   CalendarDays,
   Code2,
@@ -14,7 +9,7 @@ import {
   Workflow,
   type LucideIcon,
 } from 'lucide-react';
-import { useEffect, useState, type Ref } from 'react';
+import { useState, type Ref } from 'react';
 
 import { cn } from '@/lib/utils';
 import {
@@ -68,27 +63,34 @@ export function GhostPluginIcon({
   iconDataUrl,
   iconId,
   iconName,
+  officialCatalog = false,
+  fallbackKind,
   iconContainerRef,
   onIconLoad,
   onIconLoadError,
   size = 'md',
+  className,
 }: {
   iconDataUrl?: string;
   iconId: string;
   iconName: string;
+  officialCatalog?: boolean;
+  fallbackKind?: GhostFallbackIconKind;
   iconContainerRef?: Ref<HTMLSpanElement>;
   onIconLoad?: () => void;
   onIconLoadError?: () => void;
   size?: GhostPluginIconSize;
+  className?: string;
 }) {
-  const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  useEffect(() => {
-    setFailedSrc(null);
-  }, [iconDataUrl]);
-  const resolvedIconDataUrl = failedSrc !== iconDataUrl ? ghostPluginIconSource(iconDataUrl) : undefined;
+  const [imageState, setImageState] = useState({ source: iconDataUrl, failed: false });
+  if (imageState.source !== iconDataUrl) {
+    setImageState({ source: iconDataUrl, failed: false });
+  }
+  const failed = imageState.source === iconDataUrl && imageState.failed;
+  const antigravity = isAntigravityPluginId(iconId) || (officialCatalog && isAntigravityPluginName(iconName));
+  const resolvedIconDataUrl = !antigravity && !failed ? ghostPluginIconSource(iconDataUrl) : undefined;
   const svg = resolvedIconDataUrl ? isSvgIconSrc(resolvedIconDataUrl) : false;
-  const fallbackKind = ghostFallbackIconKind(iconName, iconId);
-  const FallbackIcon = FALLBACK_ICONS[fallbackKind];
+  const FallbackIcon = FALLBACK_ICONS[fallbackKind ?? ghostFallbackIconKind(iconName, iconId)];
 
   return (
     <span
@@ -99,9 +101,14 @@ export function GhostPluginIcon({
           ? 'bg-[var(--plugin-icon-surface)]'
           : 'bg-[var(--surface-elevated)] text-[var(--text-secondary)]',
         CONTAINER_CLASSES[size],
+        className,
       )}
     >
-      {resolvedIconDataUrl ? (
+      {antigravity ? (
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden className={SVG_ICON_CLASSES[size]}>
+          <path d={ANTIGRAVITY_MARK_PATH} />
+        </svg>
+      ) : resolvedIconDataUrl ? (
         <img
           src={resolvedIconDataUrl}
           alt=""
@@ -109,7 +116,7 @@ export function GhostPluginIcon({
           referrerPolicy="no-referrer"
           onLoad={onIconLoad}
           onError={() => {
-            setFailedSrc(resolvedIconDataUrl);
+            setImageState({ source: iconDataUrl, failed: true });
             onIconLoadError?.();
           }}
           className={cn(

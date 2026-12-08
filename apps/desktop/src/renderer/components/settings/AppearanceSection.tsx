@@ -1,6 +1,8 @@
 import { appearanceSettings, UI_FONT_PRESETS, CODE_FONT_PRESETS, TERMINAL_FONT_PRESETS } from './AppearanceSection.settings-search';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
+import { Badge } from '@/components/ui/badge';
 import { Select } from '@/components/ui/select';
 
 import { SegmentedControl } from '@/components/ui/segmented-control';
@@ -14,6 +16,7 @@ import type { LucideIcon } from 'lucide-react';
 
 import { basename, cn } from '@/lib/utils';
 import { createLogger } from '@/lib/logger';
+import { prefillThemeCreatorDraft } from '@/lib/themeCreatorDraft';
 import { resolveIsDark, useTheme } from '@/hooks/useTheme';
 import {
   clampFontSize,
@@ -35,9 +38,10 @@ import { Tip } from '@/components/ui/tooltip';
 import { Slider } from '@/components/ui/slider';
 import { extractIpcError } from '@/utils/ipcError';
 import { DefaultOverrideControls } from './DefaultOverrideControls';
+import { ChatLayoutSettings } from './ChatLayoutSettings';
 import { DockIconPicker } from './DockIconPicker';
 import { SettingsTextInput } from './SettingsTextInput';
-import { FontFamilyPicker, FontFamilyResetButton } from './FontFamilyPicker';
+import { FontFamilyPicker } from './FontFamilyPicker';
 import { LayoutResetControl } from './LayoutResetControl';
 import { SETTINGS_PAGE_TITLE_CLASS, SettingsCard, SettingsField, SettingsRow, SettingsSection } from '@/components/ui/settings-rows';
 import { WallpaperSection } from './WallpaperSection';
@@ -49,7 +53,6 @@ import {
 
 const log = createLogger('settings/AppearanceSection');
 
-/** IPC 错误码 → 专门文案；未列出的码落到通用 importFailed。 */
 const IMPORT_ERROR_KEYS: Record<string, string> = {
   THEME_UNSUPPORTED_FILE: 'settings.appearance.localThemes.importUnsupported',
   THEME_CONTRAST_UNSUPPORTED: 'settings.appearance.localThemes.importContrastUnsupported',
@@ -76,7 +79,6 @@ const CODE_FONT_PREVIEW_SAMPLE =
   '  `Hello, ${name}!`.repeat(n);\n' +
   'if (greet("AI", 0).length !== 0) throw new Error("oops");';
 
-/** 缩略图配色:取所选配色主题的真实 token,让三张预览随配色变化。 */
 interface ModePalette {
   canvas: string;
   sidebar: string;
@@ -87,7 +89,6 @@ interface ModePalette {
 }
 
 function modePalette(theme: Theme): ModePalette {
-  // 回退用同名语义角色的 CSS 变量,不写字面色值(所选主题缺项时跟随当前全局主题)。
   const value = (id: string) => resolveThemeValue(theme, id) ?? `var(--${id})`;
   return {
     canvas: value('surface'),
@@ -99,7 +100,6 @@ function modePalette(theme: Theme): ModePalette {
   };
 }
 
-/** 一张迷你 Cindy 窗口:左侧栏、右上用户消息、几行回复、底部输入框与发送键。 */
 function ModeThumbnail({ palette }: { palette: ModePalette }) {
   const bar = 'absolute h-[2px] rounded-full';
   return (
@@ -159,14 +159,9 @@ interface ThemeCardProps {
   isSelected: boolean;
   onClick: () => void;
   onKeyDown: (e: React.KeyboardEvent) => void;
-  /** 当前主题只有一种方案时，显示模式不可选。 */
   disabled?: boolean;
 }
 
-/**
- * 显示模式缩略图:外圈 12px(2px 描边 + 2px 间隙)与内图 8px 同心;选中态外圈用
- * 现有 preview-border-active,未选中透明、悬停时显出普通描边。「跟随系统」左浅右深。
- */
 function ThemeCard({
   value,
   label,
@@ -193,7 +188,7 @@ function ThemeCard({
     >
       <span
         className={cn(
-          'block rounded-xl border-2 p-[2px] transition-colors',
+          'block rounded-xl border-2 p-0.5 transition-colors',
           isSelected
             ? 'border-[var(--settings-theme-preview-border-active)]'
             : cn(
@@ -203,7 +198,7 @@ function ThemeCard({
         )}
       >
         <span
-          className="relative block h-[60px] w-[92px] overflow-hidden rounded-[8px] border"
+          className="relative block h-[60px] w-[92px] overflow-hidden rounded-lg border"
           style={{ borderColor: 'var(--settings-theme-preview-border)' }}
         >
           <ModeThumbnail palette={value === 'dark' ? dark : light} />
@@ -228,10 +223,6 @@ function ThemeCard({
   );
 }
 
-/**
- * 本地主题工具按钮 —— icon-only 方钮（36×36），hover 出 tooltip 显示文案。
- * 三个动作（新建副本 / 打开目录 / 刷新）统一描边样式、同色图标，主次靠分组而非配色区分。
- */
 function LocalThemeIconButton({
   icon: Icon,
   label,
@@ -264,7 +255,6 @@ interface FamilyDropdownProps {
   selectedId: string;
   onSelect: (familyId: string) => void;
   getLabel: (family: ThemeFamily) => string;
-  /** 只有浅色或只有深色方案的主题，在名称后标注「仅浅色 / 仅深色」。 */
   getVariantBadge: (family: ThemeFamily) => string | null;
 }
 
@@ -277,16 +267,12 @@ function singleVariantType(family: ThemeFamily): 'light' | 'dark' | null {
 function VariantBadge({ text }: { text: string | null }) {
   if (!text) return null;
   return (
-    <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--surface-chip)] px-2 py-1 text-11 font-medium leading-none text-[var(--text-secondary)]">
+    <Badge>
       {text}
-    </span>
+    </Badge>
   );
 }
 
-/**
- * 主题选择:一行设置——左侧名称,右侧与「显示语言」同款的胶囊下拉(Radix Select,
- * 同尺寸、同展开面板与选中样式)。单方案主题在名称后标「仅浅色 / 仅深色」。
- */
 function FamilyDropdown({
   label,
   ariaLabel,
@@ -323,8 +309,10 @@ function FamilyDropdown({
 }
 
 export function AppearanceSection() {
+  const navigate = useNavigate();
   const { theme, setTheme, familyId, setFamily } = useTheme();
   const {
+    customizedKeys,
     uiFamily,
     codeFamily,
     uiSize,
@@ -344,9 +332,11 @@ export function AppearanceSection() {
     resetTerminalFamily,
     resetTerminalSize,
   } = useFontSettings();
+  const customized = (key: string, legacy: boolean) => customizedKeys ? customizedKeys.includes(key) : legacy;
   const { mode: sidebarViewMode, setMode: setSidebarViewMode } = useSidebarCardMode();
   const { mode: sidebarMainViewMode, setMode: setSidebarMainViewMode } = useSidebarMainViewMode();
   const { t } = useTranslation();
+  const [creatingTheme, setCreatingTheme] = useState(false);
   const [localThemesVersion, setLocalThemesVersion] = useState(0);
   const [uiSizeInput, setUiSizeInput] = useState(String(uiSize));
   const [codeSizeInput, setCodeSizeInput] = useState(String(codeSize));
@@ -409,6 +399,21 @@ export function AppearanceSection() {
     [t],
   );
 
+  const handleCreateTheme = useCallback(async () => {
+    if (creatingTheme) return;
+    setCreatingTheme(true);
+    try {
+      const result = await prefillThemeCreatorDraft(t('settings.appearance.createTheme.prompt'));
+      if (result === 'prepared') navigate('/cc-agent/new');
+      else if (result === 'unavailable') toast.error(t('settings.appearance.createTheme.unavailable'));
+    } catch (error) {
+      log.warn('Failed to prepare theme creation draft:', error);
+      toast.error(t('settings.appearance.createTheme.startFailed'));
+    } finally {
+      setCreatingTheme(false);
+    }
+  }, [creatingTheme, navigate, t]);
+
   const handleExport = useCallback(async () => {
     const isDark = resolveIsDark(theme);
     const { theme: activeTheme } = resolveFamilyVariant(familyId, isDark ? 'dark' : 'light');
@@ -421,7 +426,6 @@ export function AppearanceSection() {
       toast.error(t('settings.appearance.localThemes.exportFailed', { error: result.error }));
       return;
     }
-    // openDir 失败只 log,不退化 success toast — 文件已落盘是主要事实
     const [, openResult] = await Promise.all([
       refreshLocalThemes(),
       window.electronAPI.localThemes.openDir(),
@@ -523,12 +527,9 @@ export function AppearanceSection() {
     setUiSizeInput(String(uiSize));
   }, [uiSize, uiSizeInput, setUiSize]);
 
-  // 三张缩略图按所选配色的浅 / 深方案上色;配色缺某一方案时用另一方案(此时模式已锁定)。
   const lightPalette = modePalette(resolveFamilyVariant(selectedFamily.id, 'light').theme);
   const darkPalette = modePalette(resolveFamilyVariant(selectedFamily.id, 'dark').theme);
 
-  // 只有一种方案的主题:显示模式固定为该方案,模式卡片只读并按实际显示选中;
-  // 用户保存的显示模式不改,换回双方案主题后照旧生效。
   const lockedType = singleVariantType(selectedFamily);
   const modeSelected = (option: ThemeOption) =>
     lockedType ? option === lockedType : theme === option;
@@ -537,21 +538,17 @@ export function AppearanceSection() {
     return only ? t(`settings.appearance.singleVariant.${only}Only`) : null;
   };
 
-  // 「外观」已是独立分区,页内不再重复页名;按主题 / 壁纸 / 字体 / 侧边栏与面板分节,
-  // 每节标题在卡片外,卡片内是带分割线的设置行(settings-rows)。
   return (
     <div className="flex flex-col gap-6">
-      {/* 页面标题:比各节标题(16px)高一级,标题段 20px / 1.3 */}
       <h2 className={SETTINGS_PAGE_TITLE_CLASS}>
         {t('settings.appearance.title')}
       </h2>
 
-      <div className="flex flex-col gap-[36px]">
+      <div className="flex flex-col gap-9">
         <SettingsSection
           id="settings-search-target-appearance-theme"
           aria-label={t(appearanceSettings.themeLabel.titleKey)}
         >
-          {/* 主题卡片紧接页面标题,不再另设节标题 */}
           <SettingsCard id={appearanceSettings.themeLabel.targetId}>
             <FamilyDropdown
               label={t(appearanceSettings.themeLabel.titleKey)}
@@ -563,7 +560,6 @@ export function AppearanceSection() {
               getVariantBadge={getVariantBadge}
             />
 
-            {/* Appearance mode — 主题决定可用方案,故排在主题之后;左名称、右缩略图 */}
             <SettingsRow
               className="cindy-segmented-row"
               title={<span id={appearanceSettings.modeLabel.targetId}>{t(appearanceSettings.modeLabel.titleKey)}</span>}
@@ -658,6 +654,19 @@ export function AppearanceSection() {
                     void handleRefresh();
                   }}
                 />
+                <Tip text={t(appearanceSettings.createTheme.descriptionKey)}>
+                  <Button
+                    id={appearanceSettings.createTheme.targetId}
+                    data-setting-id={appearanceSettings.createTheme.id}
+                    variant="secondary"
+                    size="lg"
+                    type="button"
+                    loading={creatingTheme}
+                    onClick={() => { void handleCreateTheme(); }}
+                  >
+                    {t(appearanceSettings.createTheme.titleKey)}
+                  </Button>
+                </Tip>
               </div>
               }
             />
@@ -677,7 +686,7 @@ export function AppearanceSection() {
               id={appearanceSettings.fontUiFamilyLabel.targetId}
               title={t(appearanceSettings.fontUiFamilyLabel.titleKey)}
               hint={t(appearanceSettings.fontUiFamilyLabel.descriptionKey)}
-              action={<FontFamilyResetButton value={uiFamily} onReset={resetUiFamily} />}
+              action={<DefaultOverrideControls isCustomized={customized('uiFamily', Boolean(uiFamily.trim()))} onReset={resetUiFamily} />}
             >
               <FontFamilyPicker data-setting-id={appearanceSettings.fontUiFamilyLabel.id}
                 ariaLabel={t('settings.appearance.font.uiFamily.aria')}
@@ -692,7 +701,7 @@ export function AppearanceSection() {
             <SettingsField
               title={<span id={appearanceSettings.fontUiSizeLabel.targetId}>{t(appearanceSettings.fontUiSizeLabel.titleKey)}</span>}
               hint={t(appearanceSettings.fontUiSizeLabel.descriptionKey)}
-              action={<DefaultOverrideControls isCustomized={uiSize !== DEFAULT_UI_FONT_SIZE} onReset={resetUiSize} />}
+              action={<DefaultOverrideControls isCustomized={customized('uiSize', uiSize !== DEFAULT_UI_FONT_SIZE)} onReset={resetUiSize} />}
             >
               <div className="flex items-center gap-3">
                 <Slider data-setting-id={appearanceSettings.fontUiSizeLabel.id}
@@ -732,7 +741,7 @@ export function AppearanceSection() {
               id={appearanceSettings.fontCodeFamilyLabel.targetId}
               title={t(appearanceSettings.fontCodeFamilyLabel.titleKey)}
               hint={t(appearanceSettings.fontCodeFamilyLabel.descriptionKey)}
-              action={<FontFamilyResetButton value={codeFamily} onReset={resetCodeFamily} />}
+              action={<DefaultOverrideControls isCustomized={customized('codeFamily', Boolean(codeFamily.trim()))} onReset={resetCodeFamily} />}
             >
               <FontFamilyPicker data-setting-id={appearanceSettings.fontCodeFamilyLabel.id}
                 ariaLabel={t('settings.appearance.font.codeFamily.aria')}
@@ -748,7 +757,7 @@ export function AppearanceSection() {
             <SettingsField
               title={<span id={appearanceSettings.fontCodeSizeLabel.targetId}>{t(appearanceSettings.fontCodeSizeLabel.titleKey)}</span>}
               hint={t(appearanceSettings.fontCodeSizeLabel.descriptionKey)}
-              action={<DefaultOverrideControls isCustomized={codeSize !== DEFAULT_CODE_FONT_SIZE} onReset={resetCodeSize} />}
+              action={<DefaultOverrideControls isCustomized={customized('codeSize', codeSize !== DEFAULT_CODE_FONT_SIZE)} onReset={resetCodeSize} />}
             >
               <div className="flex items-center gap-3">
                 <Slider data-setting-id={appearanceSettings.fontCodeSizeLabel.id}
@@ -788,7 +797,7 @@ export function AppearanceSection() {
               id={appearanceSettings.fontTerminalFamilyLabel.targetId}
               title={t(appearanceSettings.fontTerminalFamilyLabel.titleKey)}
               hint={t(appearanceSettings.fontTerminalFamilyLabel.descriptionKey)}
-              action={<FontFamilyResetButton value={terminalFamily} onReset={resetTerminalFamily} />}
+              action={<DefaultOverrideControls isCustomized={customized('terminalFamily', Boolean(terminalFamily.trim()))} onReset={resetTerminalFamily} />}
             >
               <FontFamilyPicker data-setting-id={appearanceSettings.fontTerminalFamilyLabel.id}
                 ariaLabel={t('settings.appearance.font.terminalFamily.aria')}
@@ -803,7 +812,7 @@ export function AppearanceSection() {
             <SettingsField
               title={<span id={appearanceSettings.fontTerminalSizeLabel.targetId}>{t(appearanceSettings.fontTerminalSizeLabel.titleKey)}</span>}
               hint={t(appearanceSettings.fontTerminalSizeLabel.descriptionKey)}
-              action={<DefaultOverrideControls isCustomized={terminalSize !== DEFAULT_TERMINAL_FONT_SIZE} onReset={resetTerminalSize} />}
+              action={<DefaultOverrideControls isCustomized={customized('terminalSize', terminalSize !== DEFAULT_TERMINAL_FONT_SIZE)} onReset={resetTerminalSize} />}
             >
               <div className="flex items-center gap-3">
                 <Slider data-setting-id={appearanceSettings.fontTerminalSizeLabel.id}
@@ -841,8 +850,6 @@ export function AppearanceSection() {
           </SettingsCard>
         </SettingsSection>
 
-        {/* Sidebar view modes — 置顶段(三态) / 主列表(两态)分离(sidebar-redesign B 期)。
-          独立卡片，沿用 NotificationSection 的 label+hint+Switch 行模式。 */}
         <SettingsSection
           id={appearanceSettings.sidebar.targetId}
           headingLevel={3}
@@ -879,6 +886,7 @@ export function AppearanceSection() {
             />
 
             <LayoutResetControl />
+            <ChatLayoutSettings />
           </SettingsCard>
         </SettingsSection>
       </div>

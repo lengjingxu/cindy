@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ChatMessage } from '@/lib/makerChatStore';
 import { groupWorkRuns, type MessageRenderItem, type ToolSegmentRenderItem, type RenderItem } from '@/components/chat/messageWorkGroups';
-import { botProcessItems, latestSettledAssistantMs, simplifyBotRenderItems, tailReplyClientIds } from '../botConversationPresentation';
+import { readBotGroupProcessMessages, projectBotGroupProcess, type BotGroupProcessMessage } from '@cindy/maker-shared/botGroupChat';
+import { botProcessItems, botTimeGroupRows, botTurnContinuations, botUnreadBoundaryItemKey, latestSettledAssistantMs, simplifyBotRenderItems, tailReplyClientIds } from '../botConversationPresentation';
+import { collectBotMessageTimeGroups, findFirstUnreadBotReplyClientId } from '../botConversationTimeline';
 
 const message = (id: string, role: ChatMessage['role'], content = id,
   extra: Partial<ChatMessage> = {}): MessageRenderItem => ({
@@ -15,14 +17,26 @@ const proseIds = (items: RenderItem[]) => items.flatMap((item) =>
   item.type === 'message' && item.message.role === 'assistant' ? [item.message.clientId] : []);
 const allKeys = (items: readonly RenderItem[]): string[] => items.flatMap((item) =>
   item.type === 'work_group' ? allKeys(item.children) : [item.key]);
-/** Top-level shape: groups render as key[children], `*` marks a live tail group. */
 const shape = (items: readonly RenderItem[]): string => items.map((item) => item.type === 'work_group'
   ? `${item.key}${item.isStreaming ? '*' : ''}[${shape(item.children)}]` : item.key).join(', ');
 const project = (items: RenderItem[], streaming: boolean) =>
   simplifyBotRenderItems(groupWorkRuns(items, streaming), streaming);
 
-// Unit regression: same production grouping and projection as MessageStream.
-// Existing tests expected progress to disappear; exercise the metadata handoff.
+it('shows a historical scheduled final result so opening the chat can mark it read (#9835)', () => {
+  const previous = message('previous', 'assistant', 'Earlier answer', {
+    turnCompleted: true, createdAt: '2026-11-10T10:00:00.000Z',
+  });
+  const scheduled = message('schedule-result:run-1', 'assistant', 'Scheduled result', {
+    createdAt: '2026-11-10T10:01:00.000Z',
+  });
+  const visible = botProcessItems(groupWorkRuns([previous, scheduled], false), false);
+  expect(proseIds(visible)).toEqual(['previous', 'schedule-result:run-1']);
+  expect(latestSettledAssistantMs(visible)).toBe(Date.parse('2026-11-10T10:01:00.000Z'));
+  expect(proseIds(project([previous, { ...scheduled, message: {
+    ...scheduled.message, turnCompleted: false,
+  } }], false))).toEqual(['previous']);
+});
+
 it('keeps working prose through streaming metadata and tools, folding only after the answer', () => {
   const user = message('u', 'user');
   const progress = message('progress', 'assistant', 'Checking the refresh', { isStreaming: true });
@@ -37,7 +51,102 @@ it('keeps working prose through streaming metadata and tools, folding only after
 });
 
 describe('teammate final-result presentation', () => {
-  // Runtime regression: persisted private prose was lifted back into the owner chat on reload.
+  const unreadKey = (rows: RenderItem[], boundary = 5_000, streaming = false) => {
+    const items = botProcessItems(groupWorkRuns(rows, streaming), streaming);
+    const unread = findFirstUnreadBotReplyClientId(items.flatMap(item =>
+      item.type === 'message' ? [item.message] : []), boundary);
+    return { items, key: botUnreadBoundaryItemKey(items, unread, botTurnContinuations(items)) };
+  };
+
+  it.each([true, false])('places the reply clock above its visible process (streaming=%s)', streaming => {
+    const start = Date.parse('2026-11-24T18:09:00Z');
+    const end = start + 5 * 60_000;
+    const rows = [
+      message('ask', 'user', 'Ready?', { createdAt: new Date(start).toISOString() }),
+      tool('read'),
+      message('answer', 'assistant', 'Done', {
+        createdAt: new Date(end).toISOString(), assistantPhase: 'final_answer',
+        isStreaming: streaming, turnCompleted: !streaming,
+      }),
+    ];
+    const items = botProcessItems(groupWorkRuns(rows, streaming), streaming);
+    const groups = collectBotMessageTimeGroups(items.flatMap(item => item.type === 'message' ? [item.message] : []));
+    const continuations = botTurnContinuations(items);
+    expect(items[1]?.type).toBe('work_group');
+    expect([...botTimeGroupRows(items, groups, continuations)]).toEqual([
+      ['msg-ask', start], [items[1]!.key, end],
+    ]);
+    expect([...botTimeGroupRows(items.slice(2), groups, continuations)]).toEqual([['msg-answer', end]]);
+  });
+
+  it('puts NEW before the same-turn process, including intervening media', () => {
+    const rows: RenderItem[] = [message('u', 'user'), tool('one'),
+      { type: 'tool_media', key: 'media-one', items: [{ kind: 'image', url: 'xdt-image://fixture.png' }] },
+      message('answer', 'assistant', 'Result', { createdAt: new Date(7_000).toISOString(), turnCompleted: true })];
+    const { items, key } = unreadKey(rows);
+    expect(key).toBe(items.find(item => item.type === 'work_group')?.key);
+    expect(key).not.toBe('msg-answer');
+  });
+
+  it.each([true, false])('does not cross a completed reply into a previous turn (user boundary=%s)', userBoundary => {
+    const { items, key } = unreadKey([message('u', 'user'), tool('one'),
+      message('old', 'assistant', 'Read result', { createdAt: new Date(4_000).toISOString(), turnCompleted: true }),
+      ...(userBoundary ? [message('u2', 'user')] : []), tool('two'),
+      message('answer', 'assistant', 'New result', { createdAt: new Date(7_000).toISOString(), turnCompleted: true })]);
+    const replyIndex = items.findIndex(item => item.key === 'msg-answer');
+    expect(key).toBe(items[replyIndex - 1]?.key);
+    expect(items[replyIndex - 1]?.type).toBe('work_group');
+  });
+
+  it('keeps NEW outside the process when live commentary folds on completion', () => {
+    const prefix = [message('u', 'user'), tool('one'), message('progress', 'assistant', 'Working', {
+      assistantPhase: 'commentary', createdAt: new Date(6_000).toISOString(),
+    })];
+    for (const streaming of [true, false]) {
+      const { items, key } = unreadKey([...prefix, message('answer', 'assistant', 'Result', {
+        assistantPhase: 'final_answer', createdAt: new Date(7_000).toISOString(),
+        isStreaming: streaming, turnCompleted: !streaming,
+      })], 5_000, streaming);
+      expect(key).toBe(items.find(item => item.type === 'work_group')?.key);
+    }
+  });
+
+  it('keeps a reply at its own boundary across an unloaded history gap or without a process', () => {
+    const answer = message('answer', 'assistant', 'Result', { createdAt: new Date(4_000_000).toISOString(), turnCompleted: true });
+    const oldTool = tool('old');
+    oldTool.toolCalls[0].createdAt = new Date(1_000).toISOString();
+    for (const rows of [[answer], [message('u', 'user'), oldTool, answer]]) {
+      expect(unreadKey(rows).key).toBe('msg-answer');
+    }
+    expect(unreadKey([answer], 5_000_000).key).toBeNull();
+  });
+
+  it('keeps NEW visible if the process was cropped out of the render window', () => {
+    const { items } = unreadKey([message('u', 'user'), tool('one'),
+      message('answer', 'assistant', 'Result', { createdAt: new Date(7_000).toISOString(), turnCompleted: true })]);
+    const reply = items.find(item => item.key === 'msg-answer')!;
+    expect(botUnreadBoundaryItemKey([reply], 'answer', botTurnContinuations(items))).toBe('msg-answer');
+    const first = message('first', 'assistant', 'First part', { createdAt: new Date(6_000).toISOString() });
+    const continuation = [items[1]!, first, reply];
+    expect(botUnreadBoundaryItemKey([first, reply], 'answer', botTurnContinuations(continuation))).toBe('msg-first');
+  });
+
+  it('does not pull an unread system-card result into the preceding process', () => {
+    const { key } = unreadKey([message('u', 'user'), tool('one'),
+      message('receipt', 'assistant', 'Delivered', { createdAt: new Date(7_000).toISOString(), systemCardType: 'bot-session-task-message' })]);
+    expect(key).toBe('msg-receipt');
+  });
+
+  it.each([true, false])('keeps one portrait per turn, including proactive turns (user boundary=%s)', userBoundary => {
+    const rows = [message('u', 'user'), tool('one'),
+      message('answer-one', 'assistant', 'First result', { turnCompleted: true }),
+      ...(userBoundary ? [message('u2', 'user')] : []), tool('two'),
+      message('answer-two', 'assistant', 'Second result', { turnCompleted: true }),
+      message('u3', 'user'), message('answer-only', 'assistant', 'Direct result', { turnCompleted: true })];
+    const projected = botProcessItems(groupWorkRuns(rows, false), false);
+    expect([...botTurnContinuations(projected)]).toEqual(['msg-answer-one', 'msg-answer-two']);
+  });
+
   it.each([true, false])('keeps private prose out of the owner chat, including folded history (streaming=%s)', streaming => {
     const trace = message('trace', 'assistant', '', { systemCardType: 'bot-direct-message' });
     const internal = message('internal', 'assistant', 'Internal answer', {
@@ -51,9 +160,6 @@ describe('teammate final-result presentation', () => {
     expect(allKeys(result)).toEqual(expect.arrayContaining(['msg-trace', 'msg-owner', 'msg-error', 'tools-audit']));
     expect(internal.message.content).toBe('Internal answer');
   });
-  // #6351: provider final_answer only closes a message, not a successful sample.
-  // Failed output remains in the expandable work history rather than being lifted
-  // beside the real answer; normal commentary is governed by the existing rules.
   it.each(['retrying', 'completed', 'exhausted', 'stopped'] as const)(
     'retains failed sampling output in work history when the retry is %s', (ending) => {
       const result = project([
@@ -70,7 +176,6 @@ describe('teammate final-result presentation', () => {
           : ending === 'retrying' ? [] : [message('error', 'error', 'Reply interrupted')]),
       ], ending === 'retrying');
       expect(proseIds(result)).toEqual(ending === 'completed' ? ['intro', 'success'] : []);
-      // Failed output remains reachable only inside the work history.
       expect(allKeys(result)).toContain('msg-failed');
       expect(allKeys(result)).toContain('msg-failed-commentary');
     });
@@ -86,7 +191,6 @@ describe('teammate final-result presentation', () => {
       message('b', 'assistant'), tool('t2'), message('final', 'assistant', 'Result', { turnCompleted: true })];
     const result = project(input, false);
     expect(proseIds(result)).toEqual(['final']);
-    // Same shape as a normal session: one outer summary with intermediate prose and inner groups.
     expect(shape(result)).toBe('msg-u, work-summary-t1[msg-a, work-t1[tools-t1], msg-b, work-t2[tools-t2]], msg-final');
     expect(input[1]).toEqual(message('a', 'assistant'));
   });
@@ -121,7 +225,6 @@ describe('teammate final-result presentation', () => {
     for (const streaming of [true, false]) {
       const result = project(input, streaming);
       expect(proseIds(result)).toEqual(['first', 'second', 'third', 'fourth']);
-      // Earlier addressed replies stay outside the preserved work history.
       expect(shape(result)).toBe('msg-u, work-summary-t1[msg-progress, work-t1[tools-t1]], msg-first, msg-second, work-t2[tools-t2], msg-third, msg-fourth');
     }
   });
@@ -268,7 +371,6 @@ describe('teammate final-result presentation', () => {
     expect(deferred.setVisible).not.toHaveBeenCalled();
     expect(deferred.retry).not.toHaveBeenCalled();
     expect(history.children).toEqual([nested, reply]);
-    // Ordinary complete groups still unwrap the single inner group with its stable key.
     const complete = simplifyBotRenderItems([{ ...history, deferred: undefined }], true);
     expect(complete).toEqual([nested, reply]);
   });
@@ -299,7 +401,6 @@ describe('teammate final-result presentation', () => {
         message('after', 'assistant', 'Continuing', { createdAt: at(6000) }),
         { type: 'work_group', key: 'work-b', isStreaming: false, children: [tool('b')] },
       ] };
-    // While the turn still runs its work stays visible, split around the delivered reply.
     const result = simplifyBotRenderItems([message('u', 'user'), summary,
       message('final', 'assistant', 'Final', { turnCompleted: true })], true);
     expect(shape(result)).toBe('msg-u, work-summary-x[msg-note, work-a[tools-a]], msg-told, '
@@ -375,7 +476,6 @@ it('does not insert interleaved valid receipts ahead of live final prose and pre
   const visible = project([input[0], ended, ...input.slice(2)], false);
   expect(allKeys(visible)).toEqual(['msg-u', 'msg-answer', 'msg-b-result']);
   expect(ended.message.botTaskResults.map(value => value.childSessionId)).toEqual(['a']);
-  // No final reply: every frozen result has a lightweight fallback once execution settles.
   expect(allKeys(project(input.slice(2), false))).toEqual(['msg-b-result', 'msg-a-result']);
 });
 
@@ -398,8 +498,6 @@ it('keeps streaming component answers visible through commentary and later tools
   expect(rows[1].type === 'message' && rows[1].message.content).toBe(body);
 });
 
-// User-approved journal: the production entry must retain its identity through the
-// first tool, commentary, engine switch and final seal; ordinary task grouping is unchanged.
 describe('continuous teammate process', () => {
   it('keeps the journal openable when an opaque history group loads before its user row', () => {
     const empty: Extract<RenderItem, { type: 'work_group' }> = { type: 'work_group', key: 'work-summary-older', children: [], isStreaming: false,
@@ -407,23 +505,25 @@ describe('continuous teammate process', () => {
     const loaded: RenderItem = { ...empty, children: [tool('older')] };
     expect(botProcessItems([empty], false)[0]?.key).toBe(botProcessItems([loaded], false)[0]?.key);
   });
-  it('keeps one stable disclosure and leaves the final reply outside', async () => {
+  it('keeps the standard switch card visible between stable process disclosures', async () => {
     const user = message('journal-user', 'user');
     const first = tool('first');
     const note = message('note', 'assistant', 'Found the cause', { assistantPhase: 'commentary' });
     const switched = message('switch', 'assistant', '', { systemCardType: 'agent-switch' });
     const stages = [[user, first], [user, first, note], [user, first, note, switched, tool('verify')]];
-    const keys = stages.map(rows => {
+    const keys = stages.map((rows, index) => {
       const result = botProcessItems(groupWorkRuns(rows, true), true);
       const groups = result.filter(item => item.type === 'work_group');
-      expect(groups).toHaveLength(1);
+      expect(groups).toHaveLength(index === 2 ? 2 : 1);
       expect(groups[0]).toMatchObject({ teammateJournal: true, isStreaming: true });
       return groups[0]!.key;
     });
     const done = botProcessItems(groupWorkRuns([...stages[2]!, message('final', 'assistant', 'Fixed and verified', { turnCompleted: true })], false), false);
     expect(done[1]?.key).toBe(keys[0]);
     expect(new Set(keys).size).toBe(1);
-    expect(proseIds(done)).toEqual(['final']);
+    expect(proseIds(done)).toEqual(['switch', 'final']);
+    expect(done).toContain(switched);
+    expect(done.map(item => item.type)).toEqual(['message', 'work_group', 'message', 'work_group', 'message']);
     expect(allKeys(done)).toEqual(expect.arrayContaining(['tools-first', 'msg-note', 'msg-switch', 'tools-verify']));
   });
   it('does not swallow an addressed answer or merge two user turns', async () => {
@@ -435,17 +535,35 @@ describe('continuous teammate process', () => {
   });
 });
 
+it.each(['answer-only', 'thinking-before-answer', 'thinking-after-answer', 'stage-note'] as const)(
+  'matches private-chat completed process contents for %s', async scenario => {
+    const ref = { groupId: 'group', executionId: 'execution', sessionId: 'lane', clientId: 'source' };
+    const source: BotGroupProcessMessage = { clientId: 'source', role: 'user', content: 'Request' };
+    const final: BotGroupProcessMessage = { clientId: 'final', role: 'assistant', content: 'Final answer', agentMeta: { turnCompleted: true } };
+    const thought: BotGroupProcessMessage = { clientId: 'thought', role: 'thinking', content: 'Thinking' };
+    const note: BotGroupProcessMessage = { clientId: 'note', role: 'assistant', content: 'Checking', agentMeta: { assistantPhase: 'commentary' } };
+    const rows = scenario === 'answer-only' ? [source, final]
+      : scenario === 'thinking-after-answer' ? [source, final, thought]
+      : [source, scenario === 'stage-note' ? note : thought, final];
+    const privateItems = botProcessItems(groupWorkRuns(rows.map(row => message(row.clientId, row.role as ChatMessage['role'], row.content as string, {
+      turnCompleted: row.agentMeta?.turnCompleted === true,
+      assistantPhase: row.agentMeta?.assistantPhase as ChatMessage['assistantPhase'],
+    })), false), false);
+    const privateProcessKeys = privateItems.flatMap(item => item.type === 'work_group' ? allKeys(item.children).map(key => key.replace(/^msg-/, '')) : []);
+    const groupRows = rows.map(row => ({ ...row, agentMeta: { ...row.agentMeta, botPrivateReply: true, botGroupLane: true } }));
+    const groupMessages = await readBotGroupProcessMessages(ref, async () => groupRows, () => false);
+    const groupProcessKeys = projectBotGroupProcess(groupMessages, false).segments.flatMap(segment =>
+      segment.kind === 'work' ? segment.items.map(item => item.key) : [segment.item.key]);
+    expect(groupProcessKeys).toEqual(privateProcessKeys);
+  },
+);
+
 describe('companion closing reply and read position', () => {
-  // #8629 + codex P2: 主进程 `canonicalReplyVisibility` 把「未封口、但有后续工具之前」
-  // 的正文排除在上游，只把「其后没有工具动作」的收尾正文算作回复。它必须真的显示出来：
-  // 折进 work_group 后组件默认折叠、`Collapse` 不挂载子项，用户既看不到、也不能据此
-  // 推进读位。归属按消息层判定（`tailReplyClientIds`），因为展示层会删行、会分窗。
   const toolUse = (id: string, toolName = 'exec'): ChatMessage =>
     ({ clientId: id, role: 'tool_use', content: '', toolUseId: `tu-${id}`, toolName });
   const toolResult = (id: string, toolUseId: string): ChatMessage =>
     ({ clientId: `${id}-result`, role: 'tool_result', content: 'ok', toolUseId });
   const toolMessages = (id: string): ChatMessage[] => [toolUse(id), toolResult(id, `tu-${id}`)];
-  /** 从投影项反推消息序列：代表旧实现（只看看得到的渲染项）能拿到的信息。 */
   const messagesOfItems = (items: readonly RenderItem[]): ChatMessage[] => items.flatMap((item) => {
     if (item.type === 'work_group') return messagesOfItems(item.children);
     if (item.type === 'message') return [item.message];
@@ -469,13 +587,10 @@ describe('companion closing reply and read position', () => {
       message('wake', 'assistant').message, ...toolMessages('follow-up'), rows[4].type === 'message' ? rows[4].message : null]
       .filter((value): value is ChatMessage => value !== null);
     const projected = projectBot(rows, messages);
-    // 收尾正文与封口回复都在流里可见,不再需要展开折叠才能看到。
     expect(proseIds(projected)).toEqual(['wake', 'closing']);
-    // 只有真正显示的顶层回复能推进读位。
     expect(latestSettledAssistantMs(projected)).toBe(Date.parse(at(41)));
   });
 
-  // 折叠里的旁白不是回复:后面还有工具动作,主进程不计入未读,读位也不能跟着它走。
   it('keeps mid-turn narration folded and out of the read position', () => {
     const rows: RenderItem[] = [
       message('u', 'user', 'Check the inbox', { createdAt: at(0) }),
@@ -492,7 +607,6 @@ describe('companion closing reply and read position', () => {
     expect(latestSettledAssistantMs(projected)).toBe(Date.parse(at(18)));
   });
 
-  // 未加载的惰性历史子项没有子行,不能当成「后面没有工具动作」:消息层同样可能还没拿到。
   it('does not promote a reply that may be followed by unloaded history', () => {
     const rows: RenderItem[] = [
       message('u', 'user', 'Check the inbox', { createdAt: at(0) }),
@@ -507,7 +621,6 @@ describe('companion closing reply and read position', () => {
     expect(latestSettledAssistantMs(projected)).toBe(Date.parse(at(18)));
   });
 
-  // steer 插话与 autoResume 续跑不开启新轮,后续工具仍然决定旁白可见性。
   it('does not treat a steer row or a resume row as a new turn', () => {
     const interjections: ChatMessage[] = [
       { clientId: 'steer', role: 'user', content: 'Also check spam', delivery: 'steer' },
@@ -529,7 +642,6 @@ describe('companion closing reply and read position', () => {
     }
   });
 
-  // 展示层整条删掉 AskUserQuestion / ExitPlanMode 与单步计划工具,消息层仍要保留这些活动边界。
   it('keeps tools that the display layer removes as an activity boundary', () => {
     const dropped: Array<[string, ChatMessage[]]> = [
       ['single-step TodoWrite', [toolUse('todo', 'TodoWrite'), toolResult('todo', 'tu-todo')]],
@@ -546,14 +658,12 @@ describe('companion closing reply and read position', () => {
         message('narration', 'assistant').message, ...toolRows];
       const projected = projectBot(rows, messages);
       expect(`${label}:${proseIds(projected).join(',')}`).toBe(`${label}:wake`);
-      // 对照:只看渲染项的旧口径会把它当收尾并推进读位。
       const itemOnly = botProcessItems(groupWorkRuns(rows, false), false,
         tailReplyClientIds(messagesOfItems(rows)));
       expect(proseIds(itemOnly)).toEqual(['wake', 'narration']);
     }
   });
 
-  // 同一轮跨历史空洞分成两个窗口时,前一个窗口不能因为看不到后一个窗口的工具就宣布收尾。
   it('does not treat a history-gap window tail as the turn closing', () => {
     const rows: RenderItem[] = [
       message('u', 'user', 'Check the inbox', { createdAt: at(0) }),
@@ -568,15 +678,12 @@ describe('companion closing reply and read position', () => {
     const projected = projectBot(rows, messages);
     expect(proseIds(projected)).toEqual(['wake']);
     expect(latestSettledAssistantMs(projected)).toBe(Date.parse(at(18)));
-    // 对照:只看前一个窗口（旧实现的窗口内扫描）会把它当收尾。
     const firstWindow = rows.slice(0, 3);
     const windowLocal = botProcessItems(groupWorkRuns(firstWindow, false), false,
       tailReplyClientIds(messagesOfItems(firstWindow)));
     expect(proseIds(windowLocal)).toEqual(['wake', 'narration']);
   });
 
-  // 隐藏 thinking 行在历史恢复时被映射层删掉,但主进程仍把它算作后续活动;
-  // 边界由 mapServerMessages 挂在相邻消息上(#8655 review P2)。
   it('keeps prose before a dropped thinking placeholder folded', () => {
     const at = (minute: number) => new Date(Date.UTC(2026, 10, 5, 0, minute)).toISOString();
     const rows: RenderItem[] = [
@@ -589,21 +696,17 @@ describe('companion closing reply and read position', () => {
       message('u', 'user').message,
       message('wake', 'assistant').message,
       message('prose', 'assistant').message,
-      // 映射层已经删掉了空 thinking 行,只留下边界标记(与生产 displayMessages 一致)。
       { clientId: 'error', role: 'error', content: 'Usage limit reached', hiddenThinkingBefore: true } as ChatMessage,
     ];
     const projected = projectBot(rows, messages);
     expect(proseIds(projected)).toEqual(['wake']);
     expect(allKeys(projected)).toContain('msg-prose');
     expect(latestSettledAssistantMs(projected)).toBe(Date.parse(at(1)));
-    // 去掉边界标记时同一段正文会被提升成收尾回复,证明结论来自这条边界。
     const withoutBoundary = messages.filter(m => m.clientId !== 'error');
     expect(proseIds(projectBot(rows, withoutBoundary))).toEqual(['wake', 'prose']);
   });
 
 
-  // 未确认的采样输出（samplingAttemptPending）与失败采样一样属于工作过程:
-  // 主进程 canonicalReplyVisibility 明确排除它，收尾判定必须同口径（#8655 review P2）。
   it('keeps unconfirmed sampling output out of the tail replies', () => {
     const at = (minute: number) => new Date(Date.UTC(2026, 10, 5, 1, minute)).toISOString();
     const rows: RenderItem[] = [
@@ -621,18 +724,14 @@ describe('companion closing reply and read position', () => {
     expect(proseIds(projected)).toEqual(['wake']);
     expect(allKeys(projected)).toContain('msg-unconfirmed');
     expect(latestSettledAssistantMs(projected)).toBe(Date.parse(at(1)));
-    // 对照:同一条正文不再是 pending 时会被当作收尾回复提升。
     const settled = messages.map(m => m.clientId === 'unconfirmed'
       ? { ...m, samplingAttemptPending: undefined } : m);
     expect(proseIds(projectBot(rows, settled))).toEqual(['wake', 'unconfirmed']);
-    // 采样被确认后的显式 `false` 同样视为已接受,不能被旧的 pending 状态挡住。
     const accepted = messages.map(m => m.clientId === 'unconfirmed'
       ? { ...m, samplingAttemptPending: false } : m);
     expect(proseIds(projectBot(rows, accepted))).toEqual(['wake', 'unconfirmed']);
   });
 
-  // 新轮次以「隐藏 thinking」结尾(例如新轮还没输出就被停掉)时,这条边界属于新轮,
-  // 不能反过来否掉上一轮的收尾回复(主进程的后续活动扫描同样以真实用户输入为界)。
   it('keeps the previous turn closing reply when the next turn ends in hidden thinking', () => {
     const at = (minute: number) => new Date(Date.UTC(2026, 10, 9, 2, minute)).toISOString();
     const rows: RenderItem[] = [
@@ -645,7 +744,6 @@ describe('companion closing reply and read position', () => {
       message('u', 'user').message,
       message('wake', 'assistant').message,
       message('closing', 'assistant').message,
-      // 新轮的隐藏 thinking 在映射阶段被删除,边界挂到了这条用户行上。
       { clientId: 'u2', role: 'user', content: 'And the calendar?', hiddenThinkingAfter: true } as ChatMessage,
     ];
     const projected = projectBot(rows, messages);
@@ -653,8 +751,6 @@ describe('companion closing reply and read position', () => {
     expect(latestSettledAssistantMs(projected)).toBe(Date.parse(at(2)));
   });
 
-  // 续跑（recovery）开启的是新一次尝试:它之前的正文已被 groupWorkRuns 的 resumed 分支
-  // 折进工作过程,不能因为后面没有工具就重新提升成正式回复（codex review P2）。
   it('keeps a superseded attempt folded when the recovery answers directly', () => {
     const rows: RenderItem[] = [
       message('u', 'user', 'Check the inbox', { createdAt: at(0) }),
@@ -668,11 +764,9 @@ describe('companion closing reply and read position', () => {
       { clientId: 'resume', role: 'user', content: 'Continue after the error',
         isContinuationTrigger: true } as ChatMessage, message('final', 'assistant').message];
     const projected = projectBot(rows, messages);
-    // 只有续跑后的最终答案在顶层;被取代的那次尝试留在折叠里,读位也不越过它。
     expect(proseIds(projected)).toEqual(['final']);
     expect(allKeys(projected)).toContain('msg-progress');
     expect(latestSettledAssistantMs(projected)).toBe(Date.parse(at(4)));
-    // 对照:没有续跑边界时同一段正文会被当作收尾提升（证明本用例靠的是续跑归属）。
     const withoutResume = rows.filter(item => item.key !== 'msg-resume');
     expect(proseIds(projectBot(withoutResume, messages.filter(m => m.clientId !== 'resume'))))
       .toEqual(['progress', 'final']);

@@ -1,13 +1,26 @@
 import { useTranslation } from 'react-i18next';
-import { readBotGroupRuntimeFailureReason, type BotGroupRuntimeFailureCode } from '@cindy/maker-shared/botGroupChat';
+import {
+  readBotGroupRuntimeFailureReason,
+  type BotGroupLocalFailureDiagnostic,
+  type BotGroupRuntimeFailureCode,
+} from '@cindy/maker-shared/botGroupChat';
 import { ErrorNotice } from '@/components/ErrorNotice';
 import { AgentErrorDetails } from './AgentErrorDetails';
 
-/** Group failures expose public categories, never the teammate's private diagnostics. */
-export function BotGroupRuntimeFailureNotice({ code, name, reason }: {
+function formatLocalDiagnosticText(diagnostic: BotGroupLocalFailureDiagnostic): string {
+  const meta = [
+    `stage=${diagnostic.stage}`,
+    ...(diagnostic.httpStatus !== undefined ? [`http=${diagnostic.httpStatus}`] : []),
+    ...(diagnostic.errorCode ? [`code=${diagnostic.errorCode}`] : []),
+  ].join(' · ');
+  return meta ? `[${meta}]\n${diagnostic.summary}` : diagnostic.summary;
+}
+
+export function BotGroupRuntimeFailureNotice({ code, name, reason, diagnostic }: {
   code: BotGroupRuntimeFailureCode;
   name: string;
   reason?: unknown;
+  diagnostic?: BotGroupLocalFailureDiagnostic;
 }) {
   const { t } = useTranslation();
   const publicReason = readBotGroupRuntimeFailureReason(code, reason);
@@ -17,9 +30,12 @@ export function BotGroupRuntimeFailureNotice({ code, name, reason }: {
     || code === 'RATE_LIMITED' || code === 'UPSTREAM_OVERLOADED' || code === 'RUNTIME_TIMEOUT'
     || code === 'REMOTE_DEVICE_LIMIT' || code === 'REMOTE_TOTAL_LIMIT');
   const guidance = t(`${key}.details`);
-  const details = needsComputer
+  const baseDetails = needsComputer
     ? `${guidance}\n${t('groupChat.notice.runtimeFailureSetupHint')}`
     : guidance;
+  const details = diagnostic
+    ? `${baseDetails}\n\n${formatLocalDiagnosticText(diagnostic)}`
+    : baseDetails;
   return <ErrorNotice
     testID="botGroup.notice"
     message={t(`${key}.summary`, { name })}

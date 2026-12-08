@@ -10,7 +10,6 @@ import { detectSensitivePath } from '../security/sensitivePath.js';
 import { visibleMessageText } from '../localDb/conversationSearch.pure.js';
 
 export interface ObserveFileSource {
-  /** Actual task execution directory; null means its worktree binding is unavailable. */
   root: string | null;
   identity: string;
   rows: Array<{ id: string; content: string; agentMeta: string | null; createdAt: number }>;
@@ -32,16 +31,13 @@ function isFinalAnswer(raw: string | null): boolean {
   } catch { return false; }
 }
 
-/** Markdown's parser excludes code fences/inline code and resolves explicit reference links. */
 function fileLinks(content: string): string[] {
   const links: string[] = [];
   marked.walkTokens(marked.lexer(visibleMessageText('assistant', content)), (token) => {
     if ((token.type !== 'link' && token.type !== 'image') || !/^!?\[/.test(token.raw)) return;
     const href = token.href;
     if (!href || href.startsWith('#')) return;
-    // Normalize source locations before scheme detection (report.md:10:2 is a file).
     const target = splitLocalLineSuffix(normalizeSandboxHref(href)).href;
-    // Web links (including Issue/PR links) are not local file references.
     if (/^[a-z][a-z\d+.-]*:/i.test(target) &&
         !/^(?:file|xdt-file|cindy-media|sandbox):/i.test(target) && !/^[a-z]:[\/\\]/i.test(target)) return;
     if (!links.includes(href)) links.push(href);
@@ -69,7 +65,6 @@ async function resolveFile(root: string | null, href: string): Promise<Resolutio
       candidate = decodeURIComponent(candidate.split(/[?#]/, 1)[0]!);
     }
   } catch { return { status: 'blocked', name: 'file' }; }
-  // Cindy's Markdown file links may carry a source line suffix.
   candidate = splitLocalLineSuffix(candidate).href;
   const name = path.win32.basename(candidate).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200) || 'file';
   const result = (status: Resolution['status']): Resolution => ({ name, status });
@@ -85,8 +80,6 @@ async function resolveFile(root: string | null, href: string): Promise<Resolutio
     if (!relative || path.isAbsolute(relative) || relative.startsWith('..') ||
         relative.split(/[\/\\]/).some(part => part.startsWith('.')) ||
         detectSensitivePath(relative, { allowEnvTemplates: false, excludeCredentialConfigDirs: true })) return result('blocked');
-    // Do not follow symlinks/junctions, including intermediate directories. Hard links
-    // are refused too: being named inside a project does not establish file ownership.
     let current = realRoot;
     const parts = relative.split(path.sep);
     for (let i = 0; i < parts.length; i++) {
@@ -102,7 +95,6 @@ async function resolveFile(root: string | null, href: string): Promise<Resolutio
   }
 }
 
-/** IDs are process-local MACs, scoped to the exact plugin approval and source facts. */
 export class PluginObserveFiles {
   private readonly secret = randomBytes(32);
   constructor(private readonly deps: {
@@ -127,7 +119,6 @@ export class PluginObserveFiles {
         guard();
         const fileId = createHmac('sha256', this.secret).update(JSON.stringify([
           scope, project, taskId, source.identity, source.root, row.id, row.content, href,
-          // Root retargeting cannot reuse an available file ID.
           resolution.root ?? null,
         ])).digest('hex');
         entries.push({ href, resolution, file: { fileId, name: resolution.name, referencedAt: row.createdAt,
