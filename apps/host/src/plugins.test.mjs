@@ -1,3 +1,4 @@
+import { createNodeMcpAppInvoker } from '../../desktop/src/main/mcp-apps/operations.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,6 +14,8 @@ import { WebSocketServer } from 'ws';
 import { createPluginControlPipe } from '../../desktop/src/main/cindy-brain/nodeRuntimePipe.ts';
 import { createGhostExecutionPipe } from '../../desktop/src/main/cindy-brain/executionPipe.ts';
 import { createCardDelivery } from './agent/wave4/plugin43/cardDelivery.ts';
+import { createPluginTaskOrigins } from './plugins/pluginTaskOriginCore.ts';
+import { createHostPluginPipeCore, createHostPluginSessionStateReader } from './plugins/pluginPipeCore.ts';
 import { GhostNetworkSlot } from '../../desktop/src/main/cindy-brain/networkSlot.ts';
 import { ConnectionTokenProvider, connectionTokenRequestFor } from '../../desktop/src/main/cindy-brain/connectionTokenProvider.ts';
 import { GhostOauthAccountManager } from '../../desktop/src/main/cindy-brain/ghostOauthAccounts.ts';
@@ -89,6 +92,11 @@ test('headless plugin capabilities distinguish scheduler support from PR trigger
   const noop = () => {};
   const imports = new Proxy({
     buildGhostHostCapabilities, createCardDelivery, createGhostExecutionPipe, installedGhostStoragePart,
+    createHostPluginAuthorization: () => ({ i18n: { t: key => key } }),
+    createHostPluginPipeCore, createHostPluginSessionStateReader,
+    createHostPluginPipeQueries: () => undefined,
+    PluginRetirement: class { admit() { return null; } },
+    createPluginTaskOrigins,
     activeOwnerScopeKey: () => 'owner:1', isAppSessionBoundaryPending: () => false,
     createLogger: () => ({ warn: noop, info: noop }), hostRuntimeLayout: () => ({ packaged: false }),
     createHeadlessPluginSandbox: options => {
@@ -134,6 +142,7 @@ test('Host assembly injects an existing saved credential and rejects its revoked
     GhostSavedCredentialManager, GhostConnectionManager, GhostNetworkSlot, GhostOauthAccountManager,
     withGhostOauthMutationLock: async (_owner, _id, _path, run) => run(),
     installedGhostMutationTargetToken, installedGhostStoragePart,
+    createPluginTaskOrigins,
     activeOwnerScopeKey: () => 'owner:1', isAppSessionBoundaryPending: () => false,
     createLogger: () => ({ warn: noop, info: noop }), hostRuntimeLayout: () => ({ packaged: false }),
     createHostPluginSecrets: () => secret, createHostPluginIdentity: () => ({}),
@@ -234,6 +243,7 @@ test('while a desktop uses the profile, plugin OAuth renews and writes nothing',
     GhostSavedCredentialManager, GhostConnectionManager, GhostNetworkSlot, GhostOauthAccountManager, heldCredentialError, holdCredentialFetch,
     withGhostOauthMutationLock: async (_owner, _id, _path, run) => run(),
     installedGhostMutationTargetToken, installedGhostStoragePart,
+    createPluginTaskOrigins,
     activeOwnerScopeKey: () => 'owner:1', isAppSessionBoundaryPending: () => false,
     createLogger: () => ({ warn: noop, info: noop }), hostRuntimeLayout: () => ({ packaged: false }),
     createHostPluginSecrets: () => secret, createHostPluginIdentity: () => ({}),
@@ -288,6 +298,7 @@ test('page tools accept a null task without changing task-bound context', async 
   const session = { id: 'task', instanceId: 'instance', agentKind: 'codex', workDir: '/workspace' };
   const boundaries = {
     createMcpAppsRuntime: () => ({ setMcpAppsHost() {} }),
+    createNodeMcpAppInvoker,
     getCurrentDbClientSnapshot: () => undefined,
     createCustomMcpStore: () => ({}), createCustomMcpRegistry: () => ({}),
     createAppServerProxyFactory: () => () => undefined,

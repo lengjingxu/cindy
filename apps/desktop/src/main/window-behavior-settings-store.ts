@@ -3,6 +3,7 @@ import { validateAdditionalSettingsOverrides } from '../shared/settingsEditableC
 import { app } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveBusinessUserDataDir } from './attachedClientDataCore.js';
 
 import { desktopMakerLogger } from './maker-host/logger-adapter.js';
 import { createOverrideSettingsFile, portableOverrideSettings } from './maker-host/override-settings-file.js';
@@ -65,7 +66,7 @@ const DEFAULTS: WindowBehaviorSettings = {
 };
 
 function settingsFilePath(): string {
-  return path.join(app.getPath('userData'), 'window-behavior-settings.json');
+  return path.join(resolveBusinessUserDataDir(app.getPath('userData')), 'window-behavior-settings.json');
 }
 
 function normalize(raw: unknown): WindowBehaviorSettings {
