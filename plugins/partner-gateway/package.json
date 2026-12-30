@@ -1,0 +1,25 @@
+{
+  "name": "cindy-partner-gateway",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:ui": "node test/view.mjs"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "1.71.1",
+    "@wecom/aibot-node-sdk": "1.0.7",
+    "@radix-ui/react-dialog": "1.1.19",
+    "@radix-ui/react-switch": "1.3.3",
+    "lucide-react": "0.468.0",
+    "qrcode": "1.5.4",
+    "react": "19.2.3",
+    "react-dom": "19.2.3"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.1",
+    "playwright-core": "1.64.0"
+  }
+}

@@ -1,0 +1,92 @@
+const readline = require('node:readline')
+const { randomUUID } = require('node:crypto')
+const { Router, requireValue, Refusal } = require('./router.cjs')
+const { storage } = require('./vault.cjs')
+const channels = require('./channels.cjs')
+const output = (data) =>
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...data }) + '\n')
+const transfers = new (require('./images.cjs').Transfers)()
+let router, scan
+async function handle({ method, params: p = {}, cindy }) {
+  if (method === 'open') {
+    if (!router)
+      router = new Router(storage(cindy?.secrets?.vault_key), channels, () =>
+        output({ method: 'changed', params: {} }),
+      )
+    return { ready: true }
+  }
+  requireValue(router, '请先初始化本机网关')
+  if (method === 'image-part' || method === 'image-reply') {
+    requireValue(router.check(p).images, '会话未开启图片回传')
+    if (method === 'image-part') return transfers.part(p)
+    return router.reply(p, transfers.take(p))
+  }
+  if (method === 'begin') {
+    const q = await channels.begin(p.platform)
+    scan = { ...q, id: randomUUID(), bot: p.bot, name: p.name }
+    return { id: scan.id, url: q.url, interval: q.interval, expires: q.expires }
+  }
+  if (method === 'cancel') {
+    if (p.id === scan?.id) scan = undefined
+    return {}
+  }
+  if (method === 'poll') {
+    const active = requireValue(
+      scan && scan.id === p.id && scan,
+      '授权请求已失效',
+    )
+    const result = await channels.poll(active)
+    requireValue(scan === active, '授权请求已取消')
+    if (result.status === 'success') {
+      scan = undefined
+      return {
+        status: 'success',
+        ...router.associate(
+          { ...active, external: result.external },
+          result.secret,
+        ),
+      }
+    }
+    return { status: result.status, interval: active.interval }
+  }
+  if (method === 'rotate') return router.rotate(p, cindy?.secrets?.app_input)
+  if (method === 'associate')
+    return router.associate(p, cindy?.secrets?.app_input)
+  if (
+    [
+      'view',
+      'config',
+      'suspend',
+      'update',
+      'sync',
+      'candidate',
+      'claim',
+      'record',
+      'check',
+      'reply',
+    ].includes(method)
+  )
+    return router[method](p)
+  throw new Refusal('不支持的操作')
+}
+const input = readline.createInterface({ input: process.stdin })
+input.on('line', async (line) => {
+  let id = null
+  try {
+    const request = JSON.parse(line)
+    id = request.id
+    const result = await handle(request)
+    output({ id, result: result === undefined ? {} : result })
+  } catch (error) {
+    output({
+      id,
+      result: {
+        refused:
+          error instanceof Refusal
+            ? error.message
+            : '操作失败，请检查网络、授权和本机存储',
+      },
+    })
+  }
+})
+input.on('close', () => process.exit(0))

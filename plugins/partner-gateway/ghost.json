@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 3,
+  "minCindyVersion": "0.1.216",
+  "id": "partner-gateway",
+  "name": "伙伴网关",
+  "version": "1.0.0",
+  "kind": "chip",
+  "entry": "main.js",
+  "launch": "resident",
+  "description": "连接飞书和企业微信，让每个群聊和私聊都有独立的伙伴话题。",
+  "whenToUse": "在伙伴专属话题中收到带有伙伴网关回执编号的任务，需要把本次答复或生成的图片发回原会话时使用。",
+  "mainView": {
+    "title": "伙伴网关",
+    "icon": "message-circle",
+    "html": "index.html"
+  },
+  "settingsHtml": "index.html",
+  "sessionContext": true,
+  "agent": {
+    "hostTools": ["history", "handoff", "control"]
+  },
+  "setup": {
+    "requires": []
+  },
+  "tools": [
+    {
+      "name": "reply",
+      "description": "从绑定的本机伙伴话题，把本次任务的文字结果通过飞书或企业微信机器人发到原群聊或私聊。每个回执仅可用一次，有效期一小时。会在本机保存发送记录。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "receipt": {
+            "type": "string",
+            "description": "本次伙伴网关任务的回执编号"
+          },
+          "text": {
+            "type": "string",
+            "description": "允许发给原会话的答复，最多 3800 字节"
+          }
+        },
+        "required": ["receipt", "text"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "reply_image",
+      "description": "通过飞书或企微向绑定的原会话发送一张本次任务生成、经 Cindy 授权交接的图片，需会话允许图片回传。用 ghost_call 顶层 attachments 交接一张不超过 2 MB 的 PNG 或 JPG。与文字回复共用一次性回执，本机只记发送状态。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "receipt": {
+            "type": "string",
+            "description": "本次伙伴网关任务的回执编号"
+          },
+          "format": {
+            "type": "string",
+            "enum": ["png", "jpg"],
+            "description": "交接图片的实际扩展名"
+          }
+        },
+        "required": ["receipt", "format"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "node": {
+    "entry": "node/worker.cjs",
+    "protocol": "json-rpc-stdio",
+    "lifecycle": "resident",
+    "secretBindings": [
+      {
+        "key": "vault_key",
+        "label": "本机网关数据密钥",
+        "methods": ["open"]
+      },
+      {
+        "key": "app_input",
+        "label": "关联应用时的临时密钥",
+        "methods": ["associate", "rotate"]
+      }
+    ]
+  }
+}
