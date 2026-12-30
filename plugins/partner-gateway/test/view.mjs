@@ -1,0 +1,154 @@
+import { chromium } from 'playwright-core'
+import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
+import { mkdirSync } from 'node:fs'
+const browser = await chromium.launch({ channel: 'chrome', headless: true })
+const errors = []
+const out = resolve('dist-test')
+mkdirSync(out, { recursive: true })
+try {
+  const page = await browser.newPage({ viewport: { width: 1080, height: 740 } })
+  page.setDefaultTimeout(5000)
+  page.on('pageerror', (e) => errors.push(e.message))
+  await page.route('https://test.local/**', (route) => {
+    const file = new URL(route.request().url()).pathname.slice(1)
+    if (['view.js', 'index.html', 'style.css'].includes(file))
+      return route.fulfill({ path: resolve('dist', file) })
+    if (file === 'wake') return route.fulfill({ json: { state: 'running' } })
+    return route.abort()
+  })
+  await page.addInitScript(() => {
+    window.calls = []
+    const ch = new BroadcastChannel('gateway-v1')
+    const app = {
+      id: '1',
+      enabled: true,
+      bot: 'a',
+      name: '门店运营',
+      platform: 'wecom',
+      status: 'online',
+      external: 'demo',
+    }
+    const chat = {
+      id: 'room-001',
+      app: '1',
+      chat: 'group1',
+      name: '上海门店协作群',
+      last: '请整理周报',
+      topic: 't-1',
+      access: 'members',
+      members: ['member-a'],
+      version: 1,
+      folder: '/Projects/门店周报',
+      alias: '',
+      kind: 'group',
+    }
+    ch.onmessage = ({ data: { method, params, id } }) => {
+      window.calls.push({ method, params })
+      const data = {
+        view: {
+          apps: window.demo ? [app] : [],
+          chats: params.app
+            ? [
+                chat,
+                {
+                  ...chat,
+                  id: 'room-002',
+                  chat: 'member-b',
+                  name: '王晨',
+                  last: '新店开业清单',
+                  kind: 'dm',
+                  access: 'off',
+                },
+              ]
+            : [],
+          messages: params.chat
+            ? [
+                {
+                  sender: 'member-a',
+                  time: Date.now(),
+                  text: '请整理周报',
+                  status: 'done',
+                },
+                {
+                  time: Date.now(),
+                  text: '已整理本周门店销售和库存数据，周五更新的两项已标注。',
+                  status: 'sent',
+                },
+              ]
+            : [],
+          more: false,
+        },
+        bots: [{ id: 'a', name: '运营伙伴' }],
+        topics: [{ id: 't-1', title: '门店运营话题' }],
+        runtime: { mode: 'ask', generation: 1 },
+        begin: {
+          id: 'qr',
+          interval: 6,
+          url: 'https://work.weixin.qq.com/ai/qr',
+        },
+        config: { id: chat.id },
+      }
+      ch.postMessage({ id, result: data[method] })
+    }
+  })
+  await page.goto('https://test.local/index.html')
+  const button = (name) => page.getByRole('button', { name, exact: true })
+  await button('添加应用').click()
+  await page.getByLabel('应用名称').fill('运营')
+  await page.getByLabel('关联伙伴').selectOption('a')
+  await button('获取二维码').click()
+  await page.locator('canvas').waitFor()
+  await button('取消扫码').click()
+  await button('关联已有').click()
+  assert.equal(await page.locator('input[type=password]').count(), 1)
+  await button('取消').click()
+  await page.evaluate(() => {
+    window.demo = true
+  })
+  await button('刷新').click()
+  await page.getByText('上海门店协作群', { exact: true }).first().click()
+  await page.getByText('已整理本周', { exact: false }).waitFor()
+  await page.screenshot({ path: out + '/desktop.png' })
+  await button('会话设置').click()
+  await page.getByText('话题执行权限', { exact: false }).waitFor()
+  await page.getByLabel('允许发起任务的人').selectOption('off')
+  await button('保存会话').click()
+  await page.locator('[role=dialog]').waitFor({ state: 'detached' })
+  assert.equal(
+    await page.evaluate(
+      () => window.calls.find((x) => x.method === 'config').params.access,
+    ),
+    'off',
+  )
+  await page.setViewportSize({ width: 320, height: 640 })
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
+  await page.screenshot({ path: out + '/mobile.png' })
+  assert.equal(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+    320,
+  )
+  await button('会话设置').click()
+  await page.getByText('话题执行权限', { exact: false }).waitFor()
+  assert.equal(
+    await page
+      .locator('[role=dialog]')
+      .evaluate((el) => el.scrollWidth <= el.clientWidth),
+    true,
+  )
+  await page.screenshot({ path: out + '/dialog.png' })
+  await button('取消').click()
+  await button('会话列表').click()
+  await button('私聊').click()
+  await page.getByText('王晨', { exact: true }).waitFor()
+  assert.equal(
+    await page.getByText('上海门店协作群', { exact: true }).count(),
+    0,
+  )
+  assert.deepEqual(errors, [])
+  console.log(
+    'Passed desktop and 320px dark: setup, QR, manual, chat policy, history, navigation',
+  )
+} finally {
+  await browser.close()
+}
