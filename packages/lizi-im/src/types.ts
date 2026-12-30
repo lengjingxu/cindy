@@ -165,6 +165,7 @@ export interface IMUnsupportedEntry {
 }
 
 export interface IMMessageEvent {
+  feishuVoice?: { read(): Promise<Buffer>; current(): boolean };
   channelName: string;
   /** Sender open_id (or channel-equivalent stable user id). */
   senderId: string;

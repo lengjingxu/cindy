@@ -21,12 +21,14 @@ import type { IMAttachment, IMMessageEvent, InteractiveCardSpec, TextChannelIM }
 import { createLogger } from '../../logger';
 import {
   captureImAccountGeneration,
+  isImAccountGenerationCurrent,
   isImAccountScopeClosedError,
   runInImAccountGeneration,
   type ImAccountGeneration,
 } from '../accountBoundary';
 
 import { getControlScope, isInControl } from './controlState';
+import { transcribeFeishuVoice } from '../feishu/voice';
 import { isCommandAuthorized, isStopCommand } from './controlCommands';
 import type { ImSlashHandlers } from './slashCommands';
 import { looksLikeSlashCommand } from './slashCommands';
@@ -263,6 +265,27 @@ export function createMessageHandler(
         }
       }
       return;
+    }
+
+    if (event.feishuVoice) {
+      const voice = event.feishuVoice;
+      const current = () => isImAccountGenerationCurrent(accountGeneration) && voice.current();
+      if (channel !== 'feishu' || event.speaker || !current()) return;
+      let text: string;
+      try {
+        const audio = await voice.read();
+        if (!current()) return;
+        text = await transcribeFeishuVoice(audio);
+      } catch {
+        if (current()) await im.sendText(event.senderId, '语音识别失败，请重发 60 秒以内的清晰语音，或发送文字。', { threadTs: event.scopeKey });
+        return;
+      }
+      if (!current()) return;
+      if (/^[!！/／]/.test(text)) {
+        await im.sendText(event.senderId, '语音不能执行控制命令，请使用文字。', { threadTs: event.scopeKey });
+        return;
+      }
+      event = { ...event, text };
     }
 
     const hasContent = event.text.length > 0 || event.attachments.length > 0;
