@@ -54,6 +54,7 @@ import { feishuEvents } from './events.js';
 import * as outbound from './outbound.js';
 import * as ownerGuard from './ownerGuard.js';
 import * as storage from './storage.js';
+import { downloadFeishuVoice } from './voice.js';
 import { parseIncoming } from './incomingContent.js';
 import { downloadAttachments } from './attachmentDownloader.js';
 import { parseCardAction } from './cardActionParser.js';
@@ -1572,7 +1573,7 @@ async function processClaimedMessage(
   } else {
     // TOFU: first p2p sender becomes owner. Send welcome and continue
     // processing this very message (so the user's first ask isn't lost).
-    if (ownerGuard.tryClaimOwner(senderOpenId)) {
+    if (msgType !== 'audio' && ownerGuard.tryClaimOwner(senderOpenId)) {
       log.info(`[feishu/wsClient] TOFU: claimed owner ...${senderOpenId.slice(-8)}`);
       emitRendererStatus();
       try {
@@ -1600,7 +1601,8 @@ async function processClaimedMessage(
     }
   }
 
-  const parsed = parseIncoming(msgType, rawContent);
+  const voice = !isGroup && msgType === 'audio';
+  const parsed = voice ? { text: '', attachments: [], unsupported: [] } : parseIncoming(msgType, rawContent);
   let attachments: Awaited<ReturnType<typeof downloadAttachments>>['attachments'] = [];
   let unsupported = parsed.unsupported;
   if (parsed.attachments.length > 0) {
@@ -1627,7 +1629,7 @@ async function processClaimedMessage(
       : parsed.text;
 
   // Drop entirely only when there's literally nothing to relay.
-  if (!text && attachments.length === 0 && unsupported.length === 0) {
+  if (!voice && !text && attachments.length === 0 && unsupported.length === 0) {
     abandonUnpairedFlat?.();
     abandonTopic?.();
     return;
@@ -1826,6 +1828,10 @@ async function processClaimedMessage(
   feishuEvents.emit('message', {
     channelName: 'feishu',
     senderId: laneUserId ?? senderOpenId,
+    ...(voice ? { feishuVoice: {
+      current: () => isActiveConnection(generation, botAppId) && ownerGuard.check(senderOpenId),
+      read: () => downloadFeishuVoice(outbound.getBoundClient(), messageId, rawContent),
+    } } : {}),
     chatId,
     contextId: botAppId,
     messageId,

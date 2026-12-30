@@ -29,6 +29,8 @@ vi.mock('../slashCommands', () => ({
   looksLikeSlashCommand: (text: string) => text.startsWith('/'),
 }));
 
+vi.mock('../../feishu/voice', () => ({ transcribeFeishuVoice: vi.fn() }));
+import { transcribeFeishuVoice } from '../../feishu/voice';
 import { createMessageHandler, isStopCommand } from '../messageHandler';
 import { enterControl, exitControl } from '../controlState';
 import {
@@ -97,7 +99,7 @@ describe('messageHandler !stop routing', () => {
   let consumePendingOpenerAsCard: ReturnType<typeof vi.fn>;
   let deliver: (event: IMMessageEvent) => void;
 
-  function wire(threadScoped: boolean): void {
+  function wire(threadScoped: boolean, channel = 'slack'): void {
     stopActiveTurn = vi.fn(async () => ({ stopped: true, droppedQueued: 0 }));
     runAgentTurn = vi.fn(async () => undefined);
     handleSlashCommand = vi.fn(async () => true);
@@ -119,7 +121,7 @@ describe('messageHandler !stop routing', () => {
     } as unknown as ChannelIM;
 
     const adapter = {
-      channel: 'slack',
+      channel,
       im,
       output: { kind: 'rich-card', im },
       ui: slackUi,
@@ -139,6 +141,60 @@ describe('messageHandler !stop routing', () => {
     exitControl('bot-ctx', 'U123456789');
     activateImAccountBoundary();
     wire(true);
+  });
+
+  function voiceEvent() {
+    wire(false, 'feishu');
+    return makeEvent({ channelName: 'feishu', text: '', senderId: 'ou_owner', scopeKey: undefined,
+      feishuVoice: { read: async () => Buffer.from('voice'), current: () => true } });
+  }
+
+  it('queues voice before subsequent text in the original conversation', async () => {
+    const voice = voiceEvent();
+    vi.mocked(transcribeFeishuVoice).mockResolvedValueOnce('会议记录');
+    deliver(voice);
+    deliver({ ...voice, feishuVoice: undefined, text: '继续', messageId: 'msg-2' });
+    await vi.waitFor(() => expect(runAgentTurn).toHaveBeenCalledTimes(2));
+    expect(runAgentTurn.mock.calls.map(([turn]) => turn.text)).toEqual(['会议记录', '继续']);
+    for (const [turn] of runAgentTurn.mock.calls) {
+      expect(turn).toMatchObject({ botContextId: 'bot-ctx', userId: 'ou_owner', attachments: [] });
+    }
+  });
+
+  it.each(['/ctr', '!stop', '！STOP'])('never executes voice control %s', async text => {
+    vi.mocked(transcribeFeishuVoice).mockResolvedValueOnce(text);
+    const voice = voiceEvent();
+    deliver(voice);
+    await vi.waitFor(() => expect(sendText).toHaveBeenCalledTimes(1));
+    expect(handleSlashCommand).not.toHaveBeenCalled();
+    expect(stopActiveTurn).not.toHaveBeenCalled();
+    expect(runAgentTurn).not.toHaveBeenCalled();
+  });
+
+  it('drops a voice result if the binding changed during recognition', async () => {
+    const voice = voiceEvent();
+    let current = true;
+    voice.feishuVoice!.current = () => current;
+    vi.mocked(transcribeFeishuVoice).mockImplementationOnce(async () => {
+      current = false;
+      return '会议记录';
+    });
+    deliver(voice);
+    await vi.waitFor(() => expect(current).toBe(false));
+    await waitForImAccountGenerationIdle(captureImAccountGeneration()!);
+    expect(current).toBe(false);
+    expect(runAgentTurn).not.toHaveBeenCalled();
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
+  it('reports recognition failure without sharing diagnostics or starting a turn', async () => {
+    vi.mocked(transcribeFeishuVoice).mockRejectedValueOnce(new Error('private'));
+    const voice = voiceEvent();
+    deliver(voice);
+    await vi.waitFor(() => expect(sendText).toHaveBeenCalledTimes(1));
+    expect(sendText.mock.calls[0][1]).toContain('语音识别失败');
+    expect(sendText.mock.calls[0][1]).not.toContain('private');
+    expect(runAgentTurn).not.toHaveBeenCalled();
   });
 
   it('silently drops messages delivered after logout closes the account boundary', async () => {
