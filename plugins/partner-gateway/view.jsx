@@ -23,6 +23,8 @@ import {
   Folder,
 } from 'lucide-react'
 import QRCode from 'qrcode'
+import rules from './grants.cjs'
+const { profiles, actions, preset, validateGrant } = rules
 const channel = new BroadcastChannel('gateway-v1')
 const waiting = new Map()
 let refresh = () => {}
@@ -67,6 +69,7 @@ const label = {
   sent: '已发出',
   unknown: '结果未确认',
   invalid: '话题或权限核验失败',
+  unverified: '暂时无法核验，未投递',
   revoked: '已撤销',
   oversize: '内容过长',
   dispatching: '投递中',
@@ -370,11 +373,85 @@ function Account({ app, bots, close, saved }) {
     </Modal>
   )
 }
+function PermissionSwitch({ name, checked, change }) {
+  return (
+    <div className="line grant-row">
+      <strong>{name}</strong>
+      <Toggle.Root
+        aria-label={name}
+        className="switch"
+        checked={checked}
+        onCheckedChange={change}
+      >
+        <Toggle.Thumb />
+      </Toggle.Root>
+    </div>
+  )
+}
+const reasons = {
+  granted: '授权',
+  revoked: '撤销',
+  paused: '暂停',
+  expired: '到期暂停',
+  invalid: '权限核验未通过',
+}
+function GrantHistory({ items }) {
+  if (!items?.length) return null
+  return (
+    <details>
+      <summary>授权记录 · 最近 {items.length} 条</summary>
+      {items.map((item) => (
+        <div className="grant-log" key={item.version}>
+          <strong>
+            {reasons[item.reason]} · 第 {item.version} 版
+          </strong>
+          <small>
+            {new Date(item.time).toLocaleString('zh-CN')} · 话题{' '}
+            {item.topic || '未绑定'}
+          </small>
+          {item.access !== 'off' && (
+            <>
+              <small>
+                {profiles[item.profile]?.label} ·{' '}
+                {item.access === 'members'
+                  ? '指定 ' + item.count + ' 人'
+                  : '全部成员'}{' '}
+                ·{' '}
+                {item.expiresAt
+                  ? new Date(item.expiresAt).toLocaleString('zh-CN') + ' 到期'
+                  : '长期有效'}
+              </small>
+              {item.members?.length > 0 && (
+                <small>成员 ID · {item.members.join('、')}</small>
+              )}
+              <small>
+                {[
+                  '文字',
+                  item.images && '图片',
+                  item.files && '文件',
+                  ...(item.actions || []).map((x) => actions[x]),
+                ]
+                  .filter(Boolean)
+                  .join('、')}
+              </small>
+            </>
+          )}
+        </div>
+      ))}
+    </details>
+  )
+}
 function Config({ app, chat: c, close, saved }) {
   const [list, setList] = useState([]),
     [busy, lock] = useState(false),
     [error, err] = useState('')
   const [images, setImages] = useState(!!c.images)
+  const [files, setFiles] = useState(!!c.files)
+  const [profile, chooseProfile] = useState(c.grant?.profile || '')
+  const [custom, chooseActions] = useState(c.grant?.actions || [])
+  const [duration, chooseDuration] = useState(c.grant?.expiresAt ? 'keep' : '0')
+  const submitting = useRef(false)
+  const readId = useRef(0)
   const [access, allow] = useState(c.access),
     [folder, dir] = useState(c.folder),
     [members, setMembers] = useState(c.members.join('\n')),
@@ -383,6 +460,41 @@ function Config({ app, chat: c, close, saved }) {
   const [runtime, setRuntime] = useState(),
     [mode, setMode] = useState(c.mode || ''),
     [copied, copy] = useState(false)
+  const active = access !== 'off'
+  const memberIds = [...new Set(members.split(/[\s,，]+/).filter(Boolean))]
+  const availableSenders = c.senders?.filter((id) => !memberIds.includes(id))
+  const selected =
+    profile === 'custom' ? custom : preset(profile, folder.trim())
+  const effectiveMode = active ? profiles[profile]?.mode || mode : mode
+  function grant() {
+    return {
+      profile,
+      actions: selected,
+      expiresAt:
+        duration === 'keep'
+          ? c.grant.expiresAt
+          : duration === '0'
+            ? 0
+            : Date.now() + Number(duration) * 86400000,
+    }
+  }
+  const problem = !active
+    ? ''
+    : !topic
+      ? '请选择专属话题'
+      : !runtime
+        ? '请先核验话题权限'
+        : !profile
+          ? '请选择授权方案'
+          : effectiveMode !== runtime.mode
+            ? '方案与话题权限不符，请选择匹配的方案'
+            : validateGrant(
+                grant(),
+                effectiveMode,
+                folder.trim(),
+                images,
+                files,
+              )
   const instruction =
     '请在当前伙伴私聊中调用 ensure_dm_thread，使用 ' +
     JSON.stringify({
@@ -398,19 +510,23 @@ function Config({ app, chat: c, close, saved }) {
     topic: c.topic,
   }
   async function load() {
+    const id = ++readId.current
     lock(true)
     err('')
+    setRuntime(undefined)
     try {
       const rows = await rpc('topics', { bot: app.bot })
+      if (id !== readId.current) return
       setList(rows)
       if (topic && rows.some((r) => r.id === topic)) {
         const r = await rpc('runtime', { ...target, topic })
+        if (id !== readId.current) return
         setRuntime(r)
       }
     } catch (e) {
-      err(e.message)
+      if (id === readId.current) err(e.message)
     } finally {
-      lock(false)
+      if (id === readId.current) lock(false)
     }
   }
   useEffect(() => {
@@ -419,29 +535,41 @@ function Config({ app, chat: c, close, saved }) {
   }, [topic])
   async function submit(e) {
     e.preventDefault()
+    if (submitting.current || busy || problem || e.nativeEvent.isComposing)
+      return
+    submitting.current = true
     lock(true)
     err('')
     try {
       await rpc('config', {
         ...target,
-        mode,
+        mode: effectiveMode,
+        grant: active ? grant() : undefined,
+        files: active && files,
         access,
         images,
         folder,
         alias,
         topic,
-        members: members.split(/[\s,，]+/).filter(Boolean),
+        members: memberIds,
       })
       saved()
     } catch (e) {
       err(e.message)
     } finally {
+      submitting.current = false
       lock(false)
     }
   }
   return (
     <Modal title="会话设置" close={close} busy={busy}>
-      <form onSubmit={submit}>
+      <form
+        className="grant-form"
+        onSubmit={submit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && e.nativeEvent.isComposing) e.preventDefault()
+        }}
+      >
         <label>
           会话备注
           <input
@@ -463,6 +591,10 @@ function Config({ app, chat: c, close, saved }) {
           value={topic}
           onChange={(e) => {
             setMode('')
+            setRuntime(undefined)
+            chooseProfile('')
+            setImages(false)
+            setFiles(false)
             pick(e.target.value)
           }}
         >
@@ -525,22 +657,136 @@ function Config({ app, chat: c, close, saved }) {
             />
           </label>
         )}
-        <div className="line">
-          <strong>允许伙伴回传图片</strong>
-          <Toggle.Root
-            aria-label="允许伙伴回传图片"
-            className="switch"
-            checked={images}
-            onCheckedChange={setImages}
+        {access === 'members' && !!availableSenders?.length && (
+          <select
+            aria-label="添加最近发言人"
+            value=""
+            onChange={(e) =>
+              setMembers([...memberIds, e.target.value].join('\n'))
+            }
           >
-            <Toggle.Thumb />
-          </Toggle.Root>
-        </div>
-        {images && (
-          <p>
-            允许通过 Cindy 交接一张 PNG 或 JPG，每次最多 2
-            MB。图片会发回当前会话。
-          </p>
+            <option value="" disabled>
+              从最近发言人添加
+            </option>
+            {availableSenders.map((id) => (
+              <option key={id} value={id}>
+                {id}
+              </option>
+            ))}
+          </select>
+        )}
+        {active && (
+          <>
+            <label>
+              授权方案
+              <select
+                aria-label="授权方案"
+                value={profile}
+                onChange={(e) => {
+                  const v = e.target.value
+                  chooseProfile(v)
+                  if (v === 'custom') setMode(runtime?.mode || '')
+                  if (v === 'answer') {
+                    setImages(false)
+                    setFiles(false)
+                  }
+                }}
+              >
+                <option value="">选择方案</option>
+                {Object.entries(profiles).map(([key, v]) => (
+                  <option
+                    key={key}
+                    value={key}
+                    disabled={!!runtime && !!v.mode && v.mode !== runtime.mode}
+                  >
+                    {v.label}
+                    {v.mode && v.mode !== runtime?.mode
+                      ? ' · 需' + modes[v.mode]
+                      : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              有效期
+              <select
+                value={duration}
+                onChange={(e) => chooseDuration(e.target.value)}
+              >
+                {!!c.grant?.expiresAt && (
+                  <option value="keep">
+                    保留至 {new Date(c.grant.expiresAt).toLocaleString('zh-CN')}
+                  </option>
+                )}
+                <option value="0">长期有效，直到撤销</option>
+                {[1, 7, 30].map((d) => (
+                  <option key={d} value={d}>
+                    从保存起 {d} 天
+                  </option>
+                ))}
+              </select>
+            </label>
+            {runtime && (
+              <p className={runtime.mode === 'bypassPermissions' ? 'warn' : ''}>
+                话题执行权限 · {modes[runtime.mode]}。
+                {runtime.mode === 'bypassPermissions'
+                  ? '伙伴可能直接执行外部请求，请只授权可信成员。'
+                  : '网关不会更改伙伴权限。'}
+              </p>
+            )}
+            {profile && (
+              <section className="runtime">
+                <strong>交给伙伴的工作</strong>
+                {profile === 'custom' ? (
+                  Object.entries(actions).map(([key, name]) => (
+                    <PermissionSwitch
+                      key={key}
+                      name={name}
+                      checked={custom.includes(key)}
+                      change={(on) =>
+                        chooseActions((old) =>
+                          on ? [...old, key] : old.filter((x) => x !== key),
+                        )
+                      }
+                    />
+                  ))
+                ) : (
+                  <p>
+                    {['问答', ...selected.map((x) => actions[x])].join('、')}
+                  </p>
+                )}
+                <p>
+                  工作范围随消息交给伙伴。工具和子任务仍由 Cindy
+                  审批，网关不能限制伙伴在其他工具中的操作。
+                </p>
+              </section>
+            )}
+            {profile && profile !== 'answer' && (
+              <>
+                <strong>发回原聊天 · 每次限一条</strong>
+                <PermissionSwitch
+                  name="允许伙伴回传图片"
+                  checked={images}
+                  change={setImages}
+                />
+                <PermissionSwitch
+                  name="允许伙伴回传文件"
+                  checked={files}
+                  change={setFiles}
+                />
+                {images && (
+                  <p>可回传一张 Cindy 交接的 PNG 或 JPG，最多 2 MiB。</p>
+                )}
+                {files && (
+                  <p>
+                    仅从话题工作目录中本次指定的位置读取一份 PDF、DOCX、XLSX 或
+                    PPTX，最多 2
+                    MiB。请只授权可信成员，网关无法核实文件内容来源。
+                  </p>
+                )}
+              </>
+            )}
+          </>
         )}
         <label>
           项目文件夹
@@ -553,11 +799,13 @@ function Config({ app, chat: c, close, saved }) {
         <p>
           目录随任务交给伙伴，不会改变话题工作区或限制文件访问。话题仍可使用伙伴已有的工具和记忆。
         </p>
-        {topic && (
+        {topic && (!active || profile === 'custom') && (
           <section className="runtime">
-            <strong>
-              话题执行权限 · {runtime ? modes[runtime.mode] : '待核验'}
-            </strong>
+            {!active && (
+              <strong>
+                话题执行权限 · {runtime ? modes[runtime.mode] : '待核验'}
+              </strong>
+            )}
             <label>
               本会话允许的执行权限
               <select
@@ -574,23 +822,28 @@ function Config({ app, chat: c, close, saved }) {
               </select>
             </label>
             <p>
-              权限由伙伴统一管理。网关只在实际权限与所选权限相同时投递，检测到变化会暂停会话。
+              网关只核对权限，不修改伙伴设置。伙伴或话题的权限变化后，须重新核对才能继续投递。
             </p>
-            {mode === 'bypassPermissions' && (
+            {!active && runtime?.mode === 'bypassPermissions' && (
               <p className="warn">
                 完全信任的伙伴可能直接执行外部请求。请仅向受信任成员开放。
               </p>
             )}
-            {access !== 'off' && runtime && mode && mode !== runtime.mode && (
-              <ErrorLine text="当前权限不匹配，请保持暂停。" />
-            )}
           </section>
         )}
-        {access !== 'off' && (
-          <p className="warn">
-            仅向你信任的成员开放。伙伴调用回复工具后，答复会发回原会话。
+        <GrantHistory items={c.audit} />
+        {active && profile && !problem && (
+          <p role="status">
+            保存后，
+            {access === 'members'
+              ? '指定的 ' + memberIds.length + ' 人'
+              : c.kind === 'group'
+                ? '群内所有成员（含后续加入者）'
+                : '此私聊联系人'}
+            可持续向{app.name}关联的伙伴发起请求。暂停后尚未使用的回执立即失效。
           </p>
         )}
+        {active && problem && <p role="status">{problem}</p>}
         {c.access !== 'off' && <p>保存将撤销本会话尚未使用的回复回执。</p>}
         <ErrorLine text={error} />
         <footer>
@@ -598,11 +851,7 @@ function Config({ app, chat: c, close, saved }) {
           <button
             className="primary"
             disabled={
-              busy ||
-              (access !== 'off' &&
-                (!mode ||
-                  runtime?.mode !== mode ||
-                  !list.some((t) => t.id === topic)))
+              busy || !!problem || (access === 'members' && !memberIds.length)
             }
           >
             保存会话
@@ -948,7 +1197,7 @@ function App() {
                       }
                     }}
                   >
-                    {c.testing ? '撤销测试' : '暂停'}
+                    {c.testing ? '撤销测试' : c.grant ? '撤销授权' : '暂停'}
                   </Button>
                 )}
                 <Button onClick={() => dialog('chat')}>
@@ -960,6 +1209,9 @@ function App() {
                 <span>
                   <ShieldCheck />
                   {label[c.access]}
+                  {c.access !== 'off' &&
+                    c.grant &&
+                    ' · ' + profiles[c.grant.profile].label}
                 </span>
                 <span>
                   <MessageSquareText />
@@ -1004,6 +1256,7 @@ function App() {
                         minute: '2-digit',
                       })}{' '}
                       · {label[m.status]}
+                      {m.grantVersion && ' · 授权第 ' + m.grantVersion + ' 版'}
                     </small>
                     <div>{m.text}</div>
                     {!before &&
@@ -1058,7 +1311,13 @@ function App() {
         />
       )}
       {modal === 'chat' && c && (
-        <Config app={a} chat={c} saved={saved} close={() => dialog('')} />
+        <Config
+          key={c.id + '-' + c.version + '-' + a.bot}
+          app={a}
+          chat={c}
+          saved={saved}
+          close={() => dialog('')}
+        />
       )}
     </main>
   )

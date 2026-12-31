@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { directory } from '../host.js'
+import { directory, VerificationUnavailable } from '../host.js'
 import { Router } from '../node/router.cjs'
 import { storage } from '../node/vault.cjs'
 import { begin, poll, fromFeishu, fromWecom } from '../node/channels.cjs'
@@ -49,6 +49,7 @@ function fixture() {
       folder: '',
       topic: 'topic-a',
       alias: '',
+      grant: { profile: 'custom', actions: [], expiresAt: 0 },
       ...options,
     })
   const send = () => {
@@ -71,6 +72,227 @@ function fixture() {
     send,
   }
 }
+test('active grants are explicit, profile-bound and committed before use', () => {
+  const { r, db, c, config } = fixture()
+  const basic = { profile: 'answer', actions: [], expiresAt: 0 }
+  for (const p of [
+    { grant: undefined },
+    { grant: { ...basic, profile: 'forged' } },
+    { grant: basic, files: true },
+    { grant: basic, images: true },
+    { grant: basic, mode: 'auto' },
+    { grant: { ...basic, expiresAt: Date.now() - 1 } },
+    { grant: { ...basic, profile: 'auto' }, mode: 'auto' },
+    { grant: { ...basic, profile: 'custom', actions: ['other'] } },
+    { grant: { ...basic, profile: 'custom', actions: ['read'] } },
+    {
+      grant: { ...basic, profile: 'custom', actions: ['edit'] },
+      folder: tmpdir(),
+    },
+  ])
+    assert.throws(() => config(p))
+  db.save = () => {
+    throw Error('failed to persist')
+  }
+  assert.throws(() => config({ grant: basic }), /persist/)
+  assert.equal(c.access, 'off')
+  assert.equal(c.version, 1)
+  assert.equal(r.candidate(), null)
+})
+test('partial directory and timeout skip only the current message without replay', async () => {
+  const { r, c, config, incoming } = fixture()
+  config()
+  for (const cause of ['partial', 'timeout']) {
+    const host = directory(async () => {
+      if (cause === 'timeout')
+        throw Object.assign(Error('timeout'), { code: 'TIMEOUT' })
+      return {
+        content: [{ text: JSON.stringify({ ok: true, partial: true }) }],
+      }
+    })
+    incoming(cause)
+    const next = r.candidate()
+    await assert.rejects(
+      host.runtime(next.bot, next.topic, next.mode),
+      VerificationUnavailable,
+    )
+    r.record({ ...next, status: 'unverified' })
+    assert.equal(c.access, 'members')
+    assert.equal(r.candidate(), null)
+  }
+  incoming('next')
+  assert.equal(r.claim(r.candidate()).topic, 'topic-a')
+})
+test('only project scopes include the verified directory in a continuing thread', async () => {
+  for (const read of [true, false]) {
+    const { r, c, config, incoming } = fixture()
+    config({
+      folder: tmpdir(),
+      grant: {
+        profile: 'custom',
+        actions: read ? ['read', 'delegate'] : ['create'],
+        expiresAt: 0,
+      },
+    })
+    incoming('project')
+    const job = r.claim(r.candidate())
+    let request
+    const host = directory(async (_, name, args) => {
+      assert.equal(name, 'send_to_session')
+      request = args
+      return {
+        content: [
+          { text: JSON.stringify({ ok: true, target_session_id: job.topic }) },
+        ],
+      }
+    })
+    await host.send(job)
+    assert.equal(request.target_session_id, c.topic)
+    assert.equal(request.message.includes(JSON.stringify(c.folder)), read)
+    assert.equal(request.message.includes('创建和跟进子任务'), read)
+    assert.match(request.message, /保留 Cindy 的工具确认/)
+  }
+})
+test('long-term grant scopes several rounds to selected senders without exposing tickets', async () => {
+  const { r, c, app, config, incoming, sends, state, channels } = fixture()
+  const grant = {
+    profile: 'full',
+    actions: ['create', 'delegate', 'plugins'],
+    expiresAt: 0,
+  }
+  config({ grant, mode: 'bypassPermissions', files: true })
+  incoming('no', 'g', 'other')
+  assert.equal(r.candidate(), null)
+  const outputs = new Set()
+  for (let i = 0; i < 3; i++) {
+    incoming('round' + i)
+    const job = r.claim(r.candidate())
+    assert.deepEqual(job.grant, grant)
+    assert.equal(job.version, c.version)
+    outputs.add(job.output)
+    await r.reply({ session: job.topic, receipt: job.receipt, text: 'ok' })
+  }
+  assert.equal(outputs.size, 3)
+  assert.equal(sends.length, 3)
+  const copy = structuredClone(state)
+  const fresh = new Router({ read: () => copy, save() {} }, channels, () => {})
+  assert.deepEqual(fresh.chat(c.id).grant, grant)
+  assert.doesNotMatch(
+    JSON.stringify(fresh.view({ app, chat: c.id })),
+    /gateway-out|receipt|NOT-FOR-VIEW/,
+  )
+  const detail = fresh.view({ app, chat: c.id }).chats[0]
+  assert.deepEqual(detail.senders, ['s', 'other'])
+  assert.equal(fresh.view({ app }).chats[0].senders, undefined)
+  assert.equal(fresh.view({ app }).chats[0].audit, undefined)
+  const record = detail.audit
+  assert.deepEqual(record[0].members, ['s'])
+  assert.equal(record.length, 1)
+  assert.equal(record[0].reason, 'granted')
+  assert.equal(record[0].count, 1)
+})
+test('old settings remain usable without granting new file access', async () => {
+  const { c, state, channels, app, config } = fixture()
+  config()
+  delete c.grant
+  delete c.audit
+  delete c.files
+  const migrated = new Router(
+    { read: () => structuredClone(state), save() {} },
+    channels,
+    () => {},
+  )
+  migrated.receive(migrated.app(app), {
+    mid: 'old',
+    sender: 's',
+    kind: 'group',
+    chat: 'g',
+    text: 'ok',
+  })
+  const job = migrated.claim(migrated.candidate())
+  assert.equal(job.output, undefined)
+  assert.equal(job.grant, undefined)
+  await assert.rejects(
+    migrated.reply(
+      { session: job.topic, receipt: job.receipt },
+      { kind: 'file', format: 'pdf' },
+    ),
+  )
+  await migrated.reply({ session: job.topic, receipt: job.receipt, text: 'ok' })
+})
+test('expiry and revocation stop queued requests, pending replies and in-flight uploads', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  for (const variant of ['expire', 'revoke', 'version', 'mismatch']) {
+    const { r, c, app, config, send, incoming } = fixture()
+    config({
+      grant: {
+        profile: 'custom',
+        actions: ['create'],
+        expiresAt: Date.now() + 3000,
+      },
+      files: true,
+    })
+    const p = send()
+    incoming('queued')
+    if (variant === 'expire') t.mock.timers.tick(3001)
+    if (variant === 'revoke') r.suspend({ id: c.id })
+    if (variant === 'version') config()
+    if (variant === 'mismatch')
+      r.record({ receipt: p.receipt, status: 'invalid' })
+    assert.equal(r.candidate(), null)
+    assert.throws(() => r.check(p))
+    if (variant !== 'version') assert.equal(c.access, 'off')
+    if (variant === 'expire') assert.equal(c.audit[0].reason, 'expired')
+    assert.equal(r.view({ app }).chats[0].files, false)
+  }
+  const { r, c, app, config, send } = fixture()
+  config({ files: true })
+  const p = send()
+  r.live.get(app).client.file = async (_, doc, valid) => {
+    assert.equal(valid(), true)
+    r.suspend({ id: c.id })
+    assert.equal(valid(), false)
+    throw Error()
+  }
+  await assert.rejects(r.reply(p, { kind: 'file', format: 'pdf' }), /未确认/)
+  await assert.rejects(r.reply(p), /失效/)
+})
+test('file transfers are type-bound, limited and never accept a renamed script', async () => {
+  const { Transfers } = await import('../node/images.cjs')
+  const transfers = new Transfers()
+  const p = { session: 'dm', receipt: 'ticket' }
+  const make = (value) =>
+    transfers.part(
+      { ...p, index: 0, bytes: Buffer.from(value).toString('base64') },
+      'file',
+    )
+  const doc = make('%PDF-1.7\n%%EOF')
+  assert.throws(() => transfers.take({ ...p, ...doc, format: 'png' }))
+  assert.throws(() =>
+    transfers.take({ ...p, ...doc, session: 'else', format: 'pdf' }, 'file'),
+  )
+  assert.equal(
+    transfers.take({ ...p, ...doc, format: 'pdf' }, 'file').kind,
+    'file',
+  )
+  for (const ext of ['pdf', 'docx', 'xlsx', 'pptx', 'sh']) {
+    assert.throws(() =>
+      transfers.take({ ...p, ...make('echo invalid'), format: ext }, 'file'),
+    )
+  }
+  const block = Buffer.alloc(65536).toString('base64')
+  let transfer
+  for (let index = 0; index < 32; index++)
+    transfer = transfers.part(
+      { ...p, index, bytes: block, ...transfer },
+      'file',
+    )
+  assert.throws(
+    () =>
+      transfers.part({ ...p, index: 32, bytes: block, ...transfer }, 'file'),
+    /MiB/,
+  )
+})
 function pausedDM() {
   const f = fixture()
   f.incoming('dm-1', 'private', 'person', 'dm')
@@ -539,7 +761,10 @@ test('Feishu sync uses the same app for connection and manual worker requests', 
   )
   events[id].status('online')
   await new Promise((resolve) => setImmediate(resolve))
-  assert.deepEqual(r.view({ app: id }).chats.map((x) => x.chat), ['joined'])
+  assert.deepEqual(
+    r.view({ app: id }).chats.map((x) => x.chat),
+    ['joined'],
+  )
   groups = [{ chat: 'new', name: 'Group B' }]
   await r.sync({ id })
   assert.equal(r.view({ app: id }).apps.find((a) => a.id === id).sync, 'done')
@@ -548,7 +773,7 @@ test('Feishu sync uses the same app for connection and manual worker requests', 
   assert.equal(r.view({ app }).chats.length, 1)
   await assert.rejects(r.sync({ id: 'missing' }), /应用未连接/)
 })
-test('Feishu API paginates groups and routes both reply types only to selected chat', async (t) => {
+test('Feishu API paginates groups and routes all reply types only to selected chat', async (t) => {
   const { connect } = (await import('../node/channels.cjs')).default
   const channel = connect(
     { platform: 'feishu', external: 'demo', secret: 'example' },
@@ -574,6 +799,12 @@ test('Feishu API paginates groups and routes both reply types only to selected c
         },
       })
     }
+    if (pathname.endsWith('/files')) {
+      assert.equal(req.body.get('file_type'), 'stream')
+      assert.equal(req.body.get('file_name'), 'result.pdf')
+      assert.equal(req.body.get('file').name, 'result.pdf')
+      return Response.json({ code: 0, data: { file_key: 'file-1' } })
+    }
     if (pathname.endsWith('/images')) {
       assert.equal(req.body.get('image_type'), 'message')
       return Response.json({ code: 0, data: { image_key: 'result' } })
@@ -592,11 +823,17 @@ test('Feishu API paginates groups and routes both reply types only to selected c
   const image = { bytes: Buffer.from('sample fixture'), format: 'png' }
   await channel.image('room2', image, () => true)
   await assert.rejects(channel.image('room2', image, () => false))
+  const doc = { format: 'pdf', bytes: Buffer.from('mock') }
+  let checks = 0
+  await assert.rejects(channel.file('room2', doc, () => ++checks === 1))
+  await channel.file('room2', doc, () => true)
+  assert.equal(JSON.parse(sent.at(-1).content).file_key, 'file-1')
   assert.deepEqual(
     sent.map((s) => [s.receive_id, s.msg_type]),
     [
       ['room2', 'text'],
       ['room2', 'image'],
+      ['room2', 'file'],
     ],
   )
   channel.close()
@@ -625,9 +862,13 @@ test('WeCom client checks acknowledgments and stops sending media on revocation'
   await assert.rejects(channel.reply('room', 'reply'))
   await assert.rejects(channel.image('room', image, () => false))
   await channel.image('room', image, () => true)
+  const doc = { format: 'pdf', bytes: Buffer.from('mock') }
+  await assert.rejects(channel.file('room', doc, () => false))
+  await channel.file('room', doc, () => true)
   assert.deepEqual(sent, [
     ['room', 'markdown'],
     ['room', 'image'],
+    ['room', 'file'],
   ])
   channel.close()
 })

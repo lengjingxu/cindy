@@ -38,6 +38,7 @@ try {
       topic: 't-1',
       access: 'members',
       members: ['member-a'],
+      senders: ['member-a', 'member-b'],
       version: 1,
       folder: '/Projects/门店周报',
       alias: '',
@@ -45,6 +46,38 @@ try {
     }
     ch.onmessage = ({ data: { method, params, id } }) => {
       window.calls.push({ method, params })
+      if (method === 'config' && params.grant) {
+        Object.assign(chat, params, {
+          version: chat.version + 1,
+          audit: [
+            {
+              ...params.grant,
+              version: chat.version + 1,
+              time: Date.now(),
+              reason: 'granted',
+              access: params.access,
+              count: params.members.length,
+              topic: params.topic,
+              files: params.files,
+            },
+          ],
+        })
+      }
+      if (method === 'suspend') {
+        Object.assign(chat, {
+          access: 'off',
+          grant: undefined,
+          files: false,
+          version: chat.version + 1,
+        })
+        chat.audit.unshift({
+          version: chat.version,
+          time: Date.now(),
+          reason: 'revoked',
+          access: 'off',
+          topic: chat.topic,
+        })
+      }
       const data = {
         view: {
           apps: window.demo ? [app] : [],
@@ -54,6 +87,10 @@ try {
                 {
                   ...chat,
                   id: 'room-002',
+                  version: 1,
+                  grant: undefined,
+                  files: false,
+                  audit: [],
                   chat: 'member-b',
                   name: '王晨',
                   last: '你好',
@@ -93,7 +130,7 @@ try {
         },
         bots: [{ id: 'a', name: '运营伙伴' }],
         topics: [{ id: 't-1', title: '门店运营话题' }],
-        runtime: { mode: 'ask', generation: 1 },
+        runtime: { mode: window.mode || 'ask', generation: 1 },
         begin: {
           id: 'qr',
           interval: 6,
@@ -128,7 +165,8 @@ try {
     const close = dialog.querySelector('.center button')
     return {
       visible:
-        rect.top >= dialog.querySelector('header').getBoundingClientRect().bottom &&
+        rect.top >=
+          dialog.querySelector('header').getBoundingClientRect().bottom &&
         rect.bottom <= dialog.getBoundingClientRect().bottom &&
         rect.height >= 200,
       background: getComputedStyle(dialog).backgroundColor,
@@ -137,7 +175,10 @@ try {
     }
   })
   console.log('Settings QR', scan)
-  await page.screenshot({ path: out + '/settings-qr.png', animations: 'disabled' })
+  await page.screenshot({
+    path: out + '/settings-qr.png',
+    animations: 'disabled',
+  })
   assert.equal(scan.visible, true)
   assert.equal(scan.cancelVisible, true)
   assert.equal(scan.background, 'rgb(22, 23, 25)')
@@ -183,7 +224,77 @@ try {
     true,
   )
   await page.screenshot({ path: out + '/dialog.png' })
+  await page.getByText('话题执行权限 · 逐次询问').waitFor()
+  const profile = page.getByLabel('授权方案')
+  await profile.selectOption('answer')
+  assert.equal(await page.getByRole('switch').count(), 0)
+  assert.ok(
+    await profile.locator('option[value=full]').evaluate((el) => el.disabled),
+  )
+  await profile.selectOption('custom')
+  const toggle = (name) => page.getByRole('switch', { name })
+  await toggle('创建和跟进子任务').click()
+  await toggle('允许伙伴回传文件').click()
+  await page.getByLabel('有效期').selectOption('7')
+  await page.getByLabel('添加最近发言人').selectOption('member-b')
+  assert.ok(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth))
+  await page
+    .getByText('交给伙伴的工作', { exact: true })
+    .evaluate((el) => el.scrollIntoView({ block: 'center' }))
+  await page.screenshot({
+    path: out + '/grant-dark.png',
+    animations: 'disabled',
+  })
+  await button('保存会话').click()
+  await dialog.waitFor({ state: 'detached' })
+  const grant = await page.evaluate(
+    () => window.calls.filter((c) => c.method === 'config').at(-1).params,
+  )
+  assert.deepEqual(grant.members, ['member-a', 'member-b'])
+  assert.deepEqual(grant.grant.actions, ['delegate'])
+  assert.ok(grant.files && !grant.images && grant.grant.profile === 'custom')
+  assert.ok(Math.abs(grant.grant.expiresAt - Date.now() - 7 * 86400000) < 30000)
+  await button('撤销授权').waitFor()
+  assert.ok(
+    await page.evaluate(() => document.documentElement.scrollWidth <= 320),
+  )
+  await button('撤销授权').click()
+  await button('撤销授权').waitFor({ state: 'detached' })
+  assert.deepEqual(
+    await page.evaluate(() =>
+      window.calls.filter((c) => c.method === 'suspend').map((c) => c.params),
+    ),
+    [{ id: 'room-001' }],
+  )
+  await page.evaluate(() => {
+    window.mode = 'auto'
+  })
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' })
+  await page.setViewportSize({ width: 692, height: 620 })
+  await button('会话设置').click()
+  await page.getByText('话题执行权限 · 自动审批').waitFor()
+  const history = dialog.locator('summary').filter({ hasText: '授权记录' })
+  await history.click()
+  await dialog.getByText('撤销 · 第 3 版').waitFor()
+  await dialog.getByText('授权 · 第 2 版').waitFor()
+  await history.click()
+  await page.getByLabel('允许发起任务的人').selectOption('members')
+  await profile.selectOption('auto')
+  await profile.evaluate((el) => el.scrollIntoView({ block: 'center' }))
+  await page.screenshot({
+    path: out + '/grant-light.png',
+    animations: 'disabled',
+  })
+  assert.ok(await button('保存会话').isEnabled())
+  assert.ok(
+    await profile.locator('option[value=answer]').evaluate((el) => el.disabled),
+  )
+  await page.evaluate(() => {
+    window.mode = 'ask'
+  })
   await button('取消').click()
+  await page.setViewportSize({ width: 320, height: 640 })
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
   await button('会话列表').click()
   await button('私聊').click()
   await page.getByText('王晨', { exact: true }).waitFor()

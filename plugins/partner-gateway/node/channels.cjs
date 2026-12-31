@@ -154,7 +154,7 @@ function feishu(app, events) {
   let closed = false,
     token,
     until = 0
-  async function api(path, data) {
+  async function api(path, data, valid) {
     if (Date.now() >= until) {
       const auth = await json(
         feishuBase + '/auth/v3/tenant_access_token/internal',
@@ -171,6 +171,7 @@ function feishu(app, events) {
       token = auth.tenant_access_token
       until = Date.now() + 1000 * (auth.expire - 60)
     }
+    if (valid && !valid()) throw Error('REVOKED')
     const multipart = data instanceof FormData
     const r = await json(feishuBase + path, {
       headers: {
@@ -216,6 +217,26 @@ function feishu(app, events) {
       } while (!closed)
       return groups
     },
+    async file(chat, { bytes, format }, valid) {
+      const body = new FormData()
+      const filename = 'result.' + format
+      body.set('file_type', 'stream')
+      body.set('file_name', filename)
+      body.set('file', new Blob([bytes]), filename)
+      const uploaded = await api('/im/v1/files', body, valid)
+      if (!uploaded.data?.file_key || !valid()) throw Error('REVOKED')
+      const { data } = await api(
+        '/im/v1/messages?receive_id_type=chat_id',
+        {
+          receive_id: chat,
+          content: JSON.stringify({ file_key: uploaded.data.file_key }),
+          msg_type: 'file',
+          uuid: randomUUID(),
+        },
+        valid,
+      )
+      if (!data?.message_id) throw Error('UNCONFIRMED')
+    },
     async image(chat, { bytes, format }, valid) {
       const body = new FormData()
       body.set('image_type', 'message')
@@ -226,23 +247,31 @@ function feishu(app, events) {
         }),
         'result.' + format,
       )
-      const uploaded = await api('/im/v1/images', body)
+      const uploaded = await api('/im/v1/images', body, valid)
       if (!uploaded.data?.image_key || !valid()) throw Error('REVOKED')
-      const { data } = await api('/im/v1/messages?receive_id_type=chat_id', {
-        receive_id: chat,
-        content: JSON.stringify({ image_key: uploaded.data.image_key }),
-        msg_type: 'image',
-        uuid: randomUUID(),
-      })
+      const { data } = await api(
+        '/im/v1/messages?receive_id_type=chat_id',
+        {
+          receive_id: chat,
+          content: JSON.stringify({ image_key: uploaded.data.image_key }),
+          msg_type: 'image',
+          uuid: randomUUID(),
+        },
+        valid,
+      )
       if (!data?.message_id) throw Error('UNCONFIRMED')
     },
-    async reply(chat, text) {
-      const { data } = await api('/im/v1/messages?receive_id_type=chat_id', {
-        receive_id: chat,
-        content: JSON.stringify({ text }),
-        msg_type: 'text',
-        uuid: randomUUID(),
-      })
+    async reply(chat, text, valid) {
+      const { data } = await api(
+        '/im/v1/messages?receive_id_type=chat_id',
+        {
+          receive_id: chat,
+          content: JSON.stringify({ text }),
+          msg_type: 'text',
+          uuid: randomUUID(),
+        },
+        valid,
+      )
       if (!data?.message_id) throw Error('UNCONFIRMED')
     },
     close() {
@@ -270,6 +299,15 @@ function weCom(app, events) {
   return {
     start: async () => {
       ws.connect()
+    },
+    async file(chat, { bytes, format }, valid) {
+      const uploaded = await ws.uploadMedia(bytes, {
+        type: 'file',
+        filename: 'result.' + format,
+      })
+      if (!uploaded?.media_id || !valid()) throw Error('REVOKED')
+      const ack = await ws.sendMediaMessage(chat, 'file', uploaded.media_id)
+      if (ack?.errcode !== 0) throw Error('UNCONFIRMED')
     },
     async image(chat, { bytes, format }, valid) {
       const uploaded = await ws.uploadMedia(bytes, {

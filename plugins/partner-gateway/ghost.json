@@ -3,12 +3,12 @@
   "minCindyVersion": "0.1.216",
   "id": "partner-gateway",
   "name": "伙伴网关",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "kind": "chip",
   "entry": "main.js",
   "launch": "resident",
   "description": "连接飞书和企业微信，让每个群聊和私聊都有独立的伙伴话题。",
-  "whenToUse": "在伙伴专属话题中收到带有伙伴网关回执编号的任务，需要把本次答复或生成的图片发回原会话时使用。",
+  "whenToUse": "在伙伴专属话题中收到带有伙伴网关回执编号的任务，需要把本次答复、生成的图片或文档发回原会话时使用。",
   "mainView": {
     "title": "伙伴网关",
     "icon": "message-circle",
@@ -40,6 +40,19 @@
           }
         },
         "required": ["receipt", "text"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "reply_file",
+      "description": "仅限开启文件回传的原话题。将本次新生成的成果按网关指令写到指定的任务工作目录相对位置，再用回执和小写扩展名发送到原聊天。仅接受 PDF、DOCX、XLSX 或 PPTX，最大 2 MiB。不要传路径、附件或收件人。与文字、图片共用一次回执。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "receipt": { "type": "string", "description": "本次伙伴网关任务的回执编号" },
+          "format": { "type": "string", "enum": ["pdf","docx","xlsx","pptx"] }
+        },
+        "required": ["receipt","format"],
         "additionalProperties": false
       }
     },
