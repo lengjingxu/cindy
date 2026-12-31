@@ -134,6 +134,8 @@ function Account({ app, bots, close, saved }) {
     [platform, setPlatform] = useState(app?.platform || 'wecom')
   const [hosts, setHosts] = useState([])
   const [host, setHost] = useState('')
+  const [remote, setRemote] = useState(false)
+  const [domain, setDomain] = useState(process.env.XIAOBAN_RELAY_HOST)
   const voice = platform === 'voice'
   useEffect(() => {
     if (voice && !app)
@@ -141,7 +143,6 @@ function Account({ app, bots, close, saved }) {
         .then((rows) => {
           setHosts(rows)
           setHost(rows[0] || '')
-          if (!rows.length) err('未发现可用的局域网地址')
         })
         .catch((e) => err(e.message))
   }, [voice])
@@ -197,7 +198,16 @@ function Account({ app, bots, close, saved }) {
     lock(true)
     err('')
     try {
-      const p = { platform, name: name.trim(), bot, ...(voice ? { host } : {}) }
+      const p = {
+        platform,
+        name: name.trim(),
+        bot,
+        ...(voice
+          ? remote
+            ? { host: domain.trim().toLowerCase(), transport: 'relay' }
+            : { host }
+          : {}),
+      }
       if (app && !manual) {
         await rpc('update', { ...p, id: app.id, version: app.version, enabled })
         saved(app.id)
@@ -328,19 +338,54 @@ function Account({ app, bots, close, saved }) {
               {!app && voice && (
                 <>
                   <label>
-                    本机局域网地址
+                    连接方式
                     <select
-                      value={host}
-                      onChange={(e) => setHost(e.target.value)}
+                      value={remote ? 'relay' : 'lan'}
+                      onChange={(e) => {
+                        setRemote(e.target.value === 'relay')
+                        err('')
+                      }}
                     >
-                      {hosts.map((ip) => (
-                        <option key={ip}>{ip}</option>
-                      ))}
+                      <option value="lan">同一局域网</option>
+                      <option value="relay">跨网中转</option>
                     </select>
                   </label>
-                  <p>
-                    手机和电脑需在同一局域网。获取二维码会在此地址开启加密连接，取消或超时自动关闭。配对后持续监听，断开应用可关闭。
-                  </p>
+                  {remote ? (
+                    <>
+                      <label>
+                        中转域名
+                        <input
+                          value={domain}
+                          onChange={(e) => setDomain(e.target.value)}
+                          placeholder="例如 devices.example.com"
+                          spellCheck="false"
+                          autoCapitalize="none"
+                          required
+                        />
+                      </label>
+                      <p>
+                        手机可使用移动网络。电脑需保持在线，提问和回复均加密传输。请先在中转服务登记这台网关的指纹。
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <label>
+                        本机局域网地址
+                        <select
+                          value={host}
+                          onChange={(e) => setHost(e.target.value)}
+                        >
+                          {hosts.map((ip) => (
+                            <option key={ip}>{ip}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <p>
+                        手机和电脑需在同一局域网。获取二维码会在此地址开启加密连接，取消或超时自动关闭。配对后持续监听，断开应用可关闭。
+                      </p>
+                      {!hosts.length && <p>未发现可用的局域网地址。</p>}
+                    </>
+                  )}
                   <p>
                     配对后请选择独立话题并授权。附近的人都能唤醒手机，请使用权限受限的伙伴。
                   </p>
@@ -399,7 +444,10 @@ function Account({ app, bots, close, saved }) {
             <button
               className="primary"
               disabled={
-                busy || !bot || !name.trim() || (voice && !app && !host)
+                busy ||
+                !bot ||
+                !name.trim() ||
+                (voice && !app && !(remote ? domain.trim() : host))
               }
             >
               {busy

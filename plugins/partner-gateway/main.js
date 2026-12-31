@@ -237,6 +237,12 @@ cindy.onHostMessage(async (msg) => {
   if (msg.type !== 'tool-call') return
   const response = { type: 'tool-result', callId: msg.callId }
   try {
+    if (msg.tool === 'relay_fingerprint') {
+      if (!(await open())) throw Error('请先打开伙伴网关初始化本机存储')
+      const result = await node('relay-fingerprint', { host: msg.args.host })
+      await cindy.send({ ...response, ok: true, result })
+      return
+    }
     const ctx = msg.args?.session_context
     if (
       !['reply', 'reply_image', 'reply_file'].includes(msg.tool) ||

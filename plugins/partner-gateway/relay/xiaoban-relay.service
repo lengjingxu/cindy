@@ -1,0 +1,26 @@
+[Unit]
+Description=Xiaoban encrypted voice relay
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/xiaoban-relay.conf
+ExecStart=/opt/xiaoban-relay/current
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=128M
+LimitNOFILE=1024
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

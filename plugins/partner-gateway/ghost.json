@@ -3,7 +3,7 @@
   "minCindyVersion": "0.1.216",
   "id": "partner-gateway",
   "name": "伙伴网关",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "kind": "chip",
   "entry": "main.js",
   "launch": "resident",
@@ -24,6 +24,16 @@
     "requires": []
   },
   "tools": [
+    {
+      "name": "relay_fingerprint",
+      "description": "查看本机网关对指定小伴中转域名的登记指纹。只返回公开指纹，不访问网络或授予权限。",
+      "parameters": {
+        "type": "object",
+        "properties": {"host": {"type": "string", "description": "中转域名，不含协议、路径和端口"}},
+        "required": ["host"],
+        "additionalProperties": false
+      }
+    },
     {
       "name": "reply",
       "description": "从绑定的本机伙伴话题，把本次任务的文字结果通过原渠道发到原聊天或语音设备朗读。每个回执仅可用一次，语音设备需要在三分钟内保持连接，其他渠道有效期一小时。会在本机保存发送记录。",

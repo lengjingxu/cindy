@@ -72,6 +72,9 @@ async function device(t) {
       req.end(JSON.stringify(body))
     })
   }
+  return { post, nonce, ...fixture(q, state, router) }
+}
+function fixture(q, state, router) {
   const grant = (patch = {}) => {
     const c = state.chats[0]
     router.config({
@@ -96,7 +99,7 @@ async function device(t) {
     }
     assert.fail('device event timeout')
   }
-  return { post, q, nonce, state, router, grant, waitFor }
+  return { q, state, router, grant, waitFor }
 }
 test('pair once, require a separate grant, restrict replies to the active device receipt', async (t) => {
   const { post, q, nonce, state, router, grant, waitFor } = await device(t)
@@ -158,49 +161,94 @@ test('cancel closes the pairing socket and rejects public or unselected addresse
 test(
   'Android Keystore and pinned TLS to real gateway on an isolated AVD',
   { skip: !process.env.XIAOBAN_AVD },
+  async (t) => exerciseAndroid(await device(t)),
+)
+
+test(
+  'Android Keystore and encrypted HTTPS via provisioned test relay',
+  {
+    skip:
+      !process.env.XIAOBAN_AVD || !process.env.QA_HOST || !process.env.QA_SEED,
+  },
   async (t) => {
-    const { q, router, grant, waitFor } = await device(t)
-    const avd = process.env.XIAOBAN_AVD
-    assert.match(avd, /^emulator-\d+$/)
-    router.notify = () => {
-      if (router.data.chats.length) {
-        router.notify = () => {}
-        grant()
-      }
+    const host = process.env.QA_HOST
+    if (process.env.QA_ADDRESS) {
+      const original = https.request
+      t.mock.method(https, 'request', (options, callback) => {
+        assert.equal(options.hostname, host)
+        const address = process.env.QA_ADDRESS
+        return original(
+          {
+            ...options,
+            lookup: (_, opts, done) =>
+              opts.all
+                ? done(null, [{ address, family: 4 }])
+                : done(null, address, 4),
+          },
+          callback,
+        )
+      })
     }
-    const child = spawn('adb', ['-s', avd, 'shell', '-T'])
-    let result = ''
-    child.stdout.on('data', (b) => (result += b))
-    const done = once(child, 'close')
-    child.stdin.end(
-      'am instrument --user 0 -w -e qr ' +
-        q.url +
-        ' app.cindy.xiaoban.debug.test/app.cindy.xiaoban.Probe\n',
+    const state = { apps: [], chats: [], seen: [], bound: {} }
+    const router = new Router(
+      { read: () => state, save() {} },
+      channels,
+      () => {},
     )
-    await waitFor(
-      () =>
-        q.poll().status === 'success' ||
-        result.includes('FAILED') ||
-        child.exitCode !== null,
-      30000,
+    const q = await voice.begin(
+      { host, name: '测试手机', bot: 'bot', transport: 'relay' },
+      router,
+      process.env.QA_SEED,
     )
-    assert.equal(q.poll().status, 'success', result)
-    await waitFor(
-      () =>
-        router.candidate() ||
-        result.includes('FAILED') ||
-        child.exitCode !== null,
-      30000,
-    )
-    assert.ok(router.candidate(), result)
-    const job = router.claim(router.candidate())
-    assert.equal(job.text, '现在几点')
-    await router.reply({
-      receipt: job.receipt,
-      text: '设备回复',
-      session: job.topic,
+    t.after(() => {
+      q.cancel()
+      for (const a of state.apps) router.stop(a.id)
     })
-    await done
-    assert.match(result, /TLS round trip OK PASS/)
+    await exerciseAndroid(fixture(q, state, router))
   },
 )
+
+async function exerciseAndroid({ q, router, grant, waitFor }) {
+  const avd = process.env.XIAOBAN_AVD
+  assert.match(avd, /^emulator-\d+$/)
+  router.notify = () => {
+    if (router.data.chats.length) {
+      router.notify = () => {}
+      grant()
+    }
+  }
+  const child = spawn('adb', ['-s', avd, 'shell', '-T'])
+  let result = ''
+  child.stdout.on('data', (b) => (result += b))
+  const done = once(child, 'close')
+  child.stdin.end(
+    'am instrument --user 0 -w -e qr ' +
+      q.url +
+      ' app.cindy.xiaoban.debug.test/app.cindy.xiaoban.Probe\n',
+  )
+  await waitFor(
+    () =>
+      q.poll().status === 'success' ||
+      result.includes('FAILED') ||
+      child.exitCode !== null,
+    30000,
+  )
+  assert.equal(q.poll().status, 'success', result)
+  await waitFor(
+    () =>
+      router.candidate() ||
+      result.includes('FAILED') ||
+      child.exitCode !== null,
+    30000,
+  )
+  assert.ok(router.candidate(), result)
+  const job = router.claim(router.candidate())
+  assert.equal(job.text, '现在几点')
+  await router.reply({
+    receipt: job.receipt,
+    text: '设备回复',
+    session: job.topic,
+  })
+  await done
+  assert.match(result, /TLS round trip OK PASS/)
+}

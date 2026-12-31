@@ -156,7 +156,10 @@ public final class PairActivity extends Activity implements SurfaceHolder.Callba
 
   private void confirm(String qr) {
     String[] parts = qr.split(":", -1);
-    if (parts.length != 6 || !qr.startsWith("xiaoban:1:") || !parts[2].matches("[0-9.]{7,15}")) {
+    if (!Relay.valid(parts)
+        && (parts.length != 6
+            || !qr.startsWith("xiaoban:1:")
+            || !parts[2].matches("[0-9.]{7,15}"))) {
       hint("请使用伙伴网关生成的小伴配对码");
       finish();
       return;
@@ -180,7 +183,7 @@ public final class PairActivity extends Activity implements SurfaceHolder.Callba
                     } catch (Gateway.Problem e) {
                       message = e.getMessage();
                     } catch (Exception e) {
-                      message = "未能配对，请检查局域网连接并重新生成配对码";
+                      message = "未能配对，请检查网络和电脑网关并重新生成配对码";
                     }
                     String result = message;
                     runOnUiThread(
