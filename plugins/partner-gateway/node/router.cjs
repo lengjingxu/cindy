@@ -15,7 +15,21 @@ const permitted = (c, sender) =>
   !c.left &&
   c.topic &&
   (c.access === 'all' || (c.access === 'members' && c.members.includes(sender)))
-const fresh = (m) => m.time + 3600000 > Date.now()
+const fresh = (m) => m.time + (m.testVersion ? 300000 : 3600000) > Date.now()
+const eligible = (c, m) =>
+  m.testVersion
+    ? c.kind === 'dm' &&
+      !c.left &&
+      c.access === 'off' &&
+      c.version === m.testVersion
+    : permitted(c, m.sender)
+const pendingTest = (c) =>
+  c.messages.some(
+    (m) =>
+      m.testVersion &&
+      fresh(m) &&
+      ['queued', 'dispatching', 'waiting', 'sending'].includes(m.status),
+  )
 class Router {
   constructor(vault, channels, notify) {
     this.vault = vault
@@ -26,6 +40,8 @@ class Router {
     for (const c of this.data.chats)
       for (const m of c.messages) {
         if (['dispatching', 'sending'].includes(m.status)) m.status = 'unknown'
+        if (m.testVersion && ['queued', 'waiting'].includes(m.status))
+          m.status = 'revoked'
       }
     for (const app of this.data.apps) if (app.enabled) this.start(app)
   }
@@ -326,6 +342,43 @@ class Router {
     this.trim(c)
     this.save()
   }
+  testReply({ id, version, bot, topic, mode, sender, time }) {
+    const c = this.chat(id)
+    const a = this.app(c.app)
+    const last = c.messages.at(-1)
+    requireValue(
+      c.kind === 'dm' &&
+        !c.left &&
+        c.access === 'off' &&
+        a.enabled &&
+        this.live.get(a.id)?.status === 'online' &&
+        c.version === version &&
+        a.bot === bot &&
+        c.topic === topic &&
+        identifier(topic) &&
+        this.data.bound[topic] === id &&
+        c.mode === mode &&
+        ['ask', 'auto', 'bypassPermissions'].includes(mode) &&
+        last?.status === 'paused' &&
+        last.sender === sender &&
+        last.time === time &&
+        !pendingTest(c),
+      '私聊或绑定已变化，请刷新后核对',
+    )
+    c.version++
+    c.updated = Date.now()
+    c.messages.push({
+      time: c.updated,
+      sender: '本机联调',
+      text: '仅回传一次「联调成功」',
+      status: 'queued',
+      receipt: randomUUID(),
+      testVersion: c.version,
+    })
+    this.trim(c)
+    this.save()
+    return { id }
+  }
   trim(c) {
     if (c.messages.length > 200)
       c.messages = c.messages.filter(
@@ -364,11 +417,12 @@ class Router {
         a.bot === bot &&
         c.topic === topic &&
         c.mode === mode &&
-        permitted(c, m.sender),
+        eligible(c, m),
       '投递权限已变更',
     )
     m.status = 'dispatching'
     this.save()
+    if (m.testVersion) return { receipt, topic, testReply: true }
     return {
       receipt,
       topic,
@@ -400,17 +454,24 @@ class Router {
         this.data.bound[session] === c.id &&
         fresh(m) &&
         ['waiting', 'dispatching'].includes(m.status) &&
-        permitted(c, m.sender) &&
+        eligible(c, m) &&
         a.enabled,
       '回执已失效或不属于当前话题',
     )
-    return { bot: a.bot, topic: c.topic, images: c.images, mode: c.mode }
+    return {
+      bot: a.bot,
+      topic: c.topic,
+      images: !m.testVersion && c.images,
+      mode: c.mode,
+    }
   }
   async reply(p, image) {
     this.check(p)
     const { c, m, a } = this.locate(p.receipt)
     const live = this.live.get(a.id)
     requireValue(live?.status === 'online', '应用未连接')
+    if (m.testVersion)
+      requireValue(!image && p.text === '联调成功', '测试仅允许回传固定文字')
     if (image) requireValue(c.images, '会话未开启图片回传')
     else {
       requireValue(
@@ -429,7 +490,7 @@ class Router {
       c.version === version &&
       this.live.get(a.id) === live &&
       fresh(m) &&
-      permitted(c, m.sender)
+      eligible(c, m)
     m.status = 'sending'
     this.save()
     try {
@@ -470,22 +531,27 @@ class Router {
     )
     const chats = this.data.chats
       .filter((c) => c.app === app)
-      .map(({ messages, ...c }) => ({
-        ...c,
-        last: messages.at(-1)?.text.slice(0, 60),
-      }))
+      .map((chat) => {
+        const { messages, ...c } = chat
+        return {
+          ...c,
+          testing: pendingTest(chat),
+          last: messages.at(-1)?.text.slice(0, 60),
+        }
+      })
       .sort((a, b) => b.updated - a.updated)
     const c = chats.find((c) => c.id === chat)
     const list = c ? this.chat(c.id).messages : []
     const end = Math.max(0, list.length - (before || 0))
     const messages = list
       .slice(Math.max(0, end - 12), end)
-      .map(({ sender, time, text, status }) => ({
+      .map(({ sender, time, text, status, testVersion }) => ({
         sender,
         time,
         text,
         status:
-          !fresh({ time }) && ['queued', 'waiting'].includes(status)
+          !fresh({ time, testVersion }) &&
+          ['queued', 'waiting'].includes(status)
             ? 'expired'
             : status,
       }))

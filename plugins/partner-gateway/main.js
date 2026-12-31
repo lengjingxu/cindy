@@ -90,6 +90,10 @@ async function ui(method, p) {
     else await host.runtime(p.bot, p.topic, p.mode)
   }
   if (method === 'runtime') return host.runtime(p.bot, p.topic)
+  if (method === 'testReply') {
+    await host.runtime(p.bot, p.topic, p.mode)
+    return node(method, p)
+  }
   if (
     [
       'view',

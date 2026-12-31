@@ -612,6 +612,77 @@ function Config({ app, chat: c, close, saved }) {
     </Modal>
   )
 }
+function TestReply({ app, chat, message, saved }) {
+  const [target, select] = useState(null)
+  const [busy, lock] = useState(false)
+  const [error, err] = useState('')
+  const sending = useRef(false)
+  function close() {
+    select(null)
+    err('')
+  }
+  async function submit() {
+    if (sending.current) return
+    sending.current = true
+    lock(true)
+    try {
+      await rpc('testReply', target)
+      close()
+      saved()
+    } catch (e) {
+      err(e.message)
+    } finally {
+      sending.current = false
+      lock(false)
+    }
+  }
+  return (
+    <>
+      <Button
+        className="test-reply"
+        onClick={() =>
+          select({
+            id: chat.id,
+            version: chat.version,
+            bot: app.bot,
+            topic: chat.topic,
+            mode: chat.mode,
+            time: message.time,
+            sender: message.sender,
+          })
+        }
+      >
+        测试私聊回传
+      </Button>
+      {target && (
+        <Modal title="测试私聊回传" close={close} busy={busy}>
+          <div className="test-confirm">
+            <strong>
+              {app.name} · {title(chat)}
+            </strong>
+            <small>私聊对象 {target.sender}</small>
+            <p>
+              请伙伴通过当前机器人发送一条固定回复。历史消息不会交给伙伴，自动投递保持暂停。
+            </p>
+            <ErrorLine text={error} />
+            <footer>
+              <Button disabled={busy} onClick={close}>
+                取消
+              </Button>
+              <Button
+                className="primary"
+                disabled={busy || !!error}
+                onClick={submit}
+              >
+                {busy ? '正在核对…' : '仅发一次「联调成功」'}
+              </Button>
+            </footer>
+          </div>
+        </Modal>
+      )}
+    </>
+  )
+}
 function App() {
   const [apps, setApps] = useState([]),
     [chats, setChats] = useState([]),
@@ -866,7 +937,7 @@ function App() {
                     {c.kind === 'group' ? '群聊' : '私聊'} · {c.chat}
                   </small>
                 </div>
-                {c.access !== 'off' && (
+                {(c.access !== 'off' || c.testing) && (
                   <Button
                     onClick={async () => {
                       try {
@@ -877,7 +948,7 @@ function App() {
                       }
                     }}
                   >
-                    暂停
+                    {c.testing ? '撤销测试' : '暂停'}
                   </Button>
                 )}
                 <Button onClick={() => dialog('chat')}>
@@ -935,6 +1006,24 @@ function App() {
                       · {label[m.status]}
                     </small>
                     <div>{m.text}</div>
+                    {!before &&
+                      i === messages.length - 1 &&
+                      m.status === 'paused' &&
+                      a.status === 'online' &&
+                      c.kind === 'dm' &&
+                      c.access === 'off' &&
+                      !c.left &&
+                      !c.testing &&
+                      c.topic &&
+                      modes[c.mode] && (
+                        <TestReply
+                          key={c.id}
+                          app={a}
+                          chat={c}
+                          message={m}
+                          saved={saved}
+                        />
+                      )}
                   </div>
                 ))}
                 {before > 0 && (

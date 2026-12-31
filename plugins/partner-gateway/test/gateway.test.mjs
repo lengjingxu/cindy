@@ -71,6 +71,121 @@ function fixture() {
     send,
   }
 }
+function pausedDM() {
+  const f = fixture()
+  f.incoming('dm-1', 'private', 'person', 'dm')
+  const dm = f.state.chats[1]
+  f.config({
+    id: dm.id,
+    version: dm.version,
+    topic: 'private-thread',
+    access: 'off',
+    images: true,
+  })
+  const target = () => ({
+    id: dm.id,
+    version: dm.version,
+    bot: 'a',
+    topic: dm.topic,
+    mode: dm.mode,
+    sender: dm.messages.at(-1).sender,
+    time: dm.messages.at(-1).time,
+  })
+  return { ...f, dm, target }
+}
+test('private test uses a separate one-shot receipt and never forwards paused input', async () => {
+  const { r, app, c, dm, config, incoming, target, sends } = pausedDM()
+  const p = target()
+  config({ access: 'off' })
+  assert.throws(() =>
+    r.testReply({
+      ...p,
+      id: c.id,
+      topic: c.topic,
+      sender: 's',
+      time: c.messages[0].time,
+    }),
+  )
+  for (const key of Object.keys(p))
+    assert.throws(() => r.testReply({ ...p, [key]: 'stale' }))
+  r.testReply(p)
+  assert.throws(() => r.testReply(p))
+  assert.equal(dm.messages[0].status, 'paused')
+  assert.equal(dm.access, 'off')
+  const job = r.claim(r.candidate())
+  assert.deepEqual(job, {
+    receipt: dm.messages[1].receipt,
+    topic: dm.topic,
+    testReply: true,
+  })
+  const dir = directory(async (_, name, args) => {
+    assert.equal(name, 'send_to_session')
+    assert.equal(args.target_session_id, dm.topic)
+    assert.doesNotMatch(args.message, /hello|person|private|reply_image/)
+    assert.match(args.message, /联调成功/)
+    assert.ok(args.message.includes(job.receipt))
+    return {
+      content: [
+        { text: JSON.stringify({ ok: true, target_session_id: dm.topic }) },
+      ],
+    }
+  })
+  await dir.send(job)
+  r.record({ receipt: job.receipt, status: 'waiting' })
+  const reply = { receipt: job.receipt, session: job.topic, text: '联调成功' }
+  incoming('dm-2', 'private', 'person', 'dm')
+  assert.equal(dm.messages.at(-1).status, 'paused')
+  assert.equal(r.candidate(), null)
+  assert.throws(() => r.testReply(target()))
+  assert.equal(r.check(reply).images, false)
+  await assert.rejects(r.reply({ ...reply, session: c.topic }))
+  await assert.rejects(r.reply({ ...reply, text: '联调成功！' }))
+  await assert.rejects(r.reply(reply, Buffer.from('image')))
+  await assert.rejects(r.reply({ ...reply, receipt: dm.messages[0].receipt }))
+  assert.deepEqual(sends, [])
+  const first = r.reply(reply)
+  await assert.rejects(r.reply(reply))
+  await first
+  await assert.rejects(r.reply(reply))
+  assert.deepEqual(sends, [{ chat: 'private', text: '联调成功' }])
+  const view = r.view({ app, chat: dm.id })
+  assert.equal(view.chats.find((x) => x.id === dm.id).testing, false)
+  assert.doesNotMatch(JSON.stringify(view), /receipt|testVersion/)
+  assert.equal(dm.access, 'off')
+})
+test('revocation, timeout, lost acknowledgement and restart never replay a private test', async () => {
+  for (const action of [
+    'restart-queued',
+    'restart-waiting',
+    'expire',
+    'revoke',
+    'unknown',
+  ]) {
+    const { r, dm, target, sends, db, channels, app } = pausedDM()
+    r.testReply(target())
+    const job = r.candidate()
+    if (action !== 'restart-queued') {
+      r.claim(job)
+      r.record({ receipt: job.receipt, status: 'waiting' })
+    }
+    const reply = { receipt: job.receipt, session: dm.topic, text: '联调成功' }
+    if (action === 'expire') dm.messages.at(-1).time -= 300001
+    if (action === 'revoke') r.suspend({ id: dm.id })
+    if (action === 'unknown') {
+      r.live.get(app).client.reply = async () => {
+        throw Error()
+      }
+      await assert.rejects(r.reply(reply), /已停止重发/)
+    }
+    const active = action.startsWith('restart')
+      ? new Router(db, channels, () => {})
+      : r
+    assert.equal(active.candidate(), null)
+    await assert.rejects(active.reply(reply))
+    assert.deepEqual(sends, [])
+    assert.equal(dm.access, 'off')
+  }
+})
 test('only visible active thread belonging to selected teammate, including later pages', async () => {
   const rows = [
     'canonical',
