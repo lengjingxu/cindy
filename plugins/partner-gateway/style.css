@@ -500,6 +500,33 @@ footer {
 .switch[data-state='checked'] span {
   transform: translateX(16px);
 }
+.grant-row {
+  min-height: 32px;
+}
+.grant-row .switch {
+  position: relative;
+}
+.grant-row .switch::before {
+  content: '';
+  position: absolute;
+  inset: -5px -3px;
+}
+.grant-log {
+  display: grid;
+  gap: 4px;
+  padding-top: 12px;
+  overflow-wrap: anywhere;
+}
+.modal .grant-form footer {
+  position: sticky;
+  bottom: 0;
+  background: var(--background);
+  padding-block: 12px;
+  border-top: 1px solid var(--border);
+}
+.grant-form :is(input, select, textarea, button) {
+  scroll-margin-block: 76px;
+}
 .back {
   display: none;
 }
@@ -544,8 +571,14 @@ footer {
     min-height: 36px;
   }
   .test-confirm button,
-  .test-reply {
+  .test-reply,
+  .grant-row,
+  .modal select,
+  .modal footer button {
     min-height: 44px;
+  }
+  .grant-row .switch::before {
+    inset: -11px -3px;
   }
   .summary h2 {
     font-size: 15px;

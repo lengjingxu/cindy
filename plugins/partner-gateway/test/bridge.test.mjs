@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { build } from 'esbuild'
 import { Router } from '../node/router.cjs'
+import { Transfers } from '../node/images.cjs'
 const bundle = await build({
   entryPoints: ['main.js'],
   write: false,
@@ -19,6 +20,8 @@ test('sandbox and worker route two chats, reject forged or repeated receipts, an
     reported = [],
     delivered = [],
     calls = []
+  const reads = [],
+    transfers = new Transfers()
   let onHost
   const r = new Router(
     { read: () => data, save() {} },
@@ -26,6 +29,10 @@ test('sandbox and worker route two chats, reject forged or repeated receipts, an
       connect: (_, events) => ({
         start: async () => events.status('online'),
         close() {},
+        file: async (chat, doc, valid) => {
+          assert.ok(valid())
+          delivered.push({ chat, format: doc.format, bytes: doc.bytes.length })
+        },
         reply: async (chat, text) => delivered.push({ chat, text }),
       }),
     },
@@ -44,6 +51,12 @@ test('sandbox and worker route two chats, reject forged or repeated receipts, an
       topic: 'topic' + num,
       access: 'all',
       mode: 'ask',
+      grant: {
+        profile: 'custom',
+        actions: ['create', 'delegate'],
+        expiresAt: 0,
+      },
+      files: num === '2',
       members: [],
       alias: '',
       folder: '',
@@ -61,11 +74,28 @@ test('sandbox and worker route two chats, reject forged or repeated receipts, an
       onHost = fn
     },
     send: async (m) => reported.push(m),
-    node: {
-      request: async ({ method, params }) => ({
+    fs: async (req) => {
+      reads.push(req)
+      const bytes = Buffer.from('%PDF-1.7\n' + 'x'.repeat(55000) + '\n%%EOF')
+      return {
+        ...req,
         ok: true,
-        result: method === 'open' ? { ready: true } : await r[method](params),
-      }),
+        content: bytes.toString('base64'),
+        bytes: bytes.length,
+      }
+    },
+    node: {
+      request: async ({ method, params }) => {
+        if (method === 'open') return { ok: true, result: { ready: true } }
+        if (method === 'file-part')
+          return { ok: true, result: transfers.part(params, 'file') }
+        if (method === 'file-reply')
+          return {
+            ok: true,
+            result: await r.reply(params, transfers.take(params, 'file')),
+          }
+        return { ok: true, result: await r[method](params) }
+      },
     },
     host: {
       call: async (_, method, args) => {
@@ -104,6 +134,8 @@ test('sandbox and worker route two chats, reject forged or repeated receipts, an
   }
   runInNewContext(bundle.outputFiles[0].text, {
     cindy,
+    atob,
+    btoa,
     BroadcastChannel: class {
       postMessage() {}
     },
@@ -132,7 +164,43 @@ test('sandbox and worker route two chats, reject forged or repeated receipts, an
     [false, false, true, false],
   )
   assert.deepEqual(delivered, [{ chat: 'room1', text: 'result' }])
+  assert.match(sends[0].message, /子任务/)
+  assert.doesNotMatch(sends[0].message, /gateway-out/)
+  const m = data.chats[1].messages[0]
+  assert.ok(sends[1].message.includes(m.output))
+  const fileCall = (record, session, format) =>
+    onHost({
+      type: 'tool-call',
+      tool: 'reply_file',
+      callId: 'bound',
+      args: {
+        receipt: record.receipt,
+        session_context: { session_id: session },
+        format,
+      },
+    })
+  await fileCall(m, 'topic1', 'pdf')
+  await fileCall(m, 'topic2', '../secret')
+  await fileCall(m, 'topic2', 'pdf')
+  await fileCall(m, 'topic2', 'pdf')
+  assert.deepEqual(
+    reported.slice(-4).map((x) => x.ok),
+    [false, false, true, false],
+  )
+  assert.equal(reads.length, 1)
+  assert.deepEqual(
+    { ...reads[0] },
+    {
+      op: 'read',
+      root: 'workdir',
+      callId: 'bound',
+      encoding: 'base64',
+      path: m.output + '.pdf',
+    },
+  )
+  assert.deepEqual(delivered[1], { chat: 'room2', format: 'pdf', bytes: 55015 })
   assert(!calls.includes('get_chat_history'))
+  assert(!calls.includes('set_session_runtime'))
 })
 test('bundled worker starts on a clean HOME and rejects absent host credentials', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'gateway-test-'))

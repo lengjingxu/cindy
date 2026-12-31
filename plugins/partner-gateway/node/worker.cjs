@@ -16,10 +16,15 @@ async function handle({ method, params: p = {}, cindy }) {
     return { ready: true }
   }
   requireValue(router, '请先初始化本机网关')
-  if (method === 'image-part' || method === 'image-reply') {
-    requireValue(router.check(p).images, '会话未开启图片回传')
-    if (method === 'image-part') return transfers.part(p)
-    return router.reply(p, transfers.take(p))
+  if (
+    ['image-part', 'image-reply', 'file-part', 'file-reply'].includes(method)
+  ) {
+    const [kind, operation] = method.split('-')
+    const target = router.check(p)
+    if (kind === 'file') requireValue(target.output, '会话未开启文件回传')
+    else requireValue(target.images, '会话未开启图片回传')
+    if (operation === 'part') return transfers.part(p, kind)
+    return router.reply(p, transfers.take(p, kind))
   }
   if (method === 'begin') {
     const q = await channels.begin(p.platform)

@@ -1,4 +1,5 @@
-import { directory } from './host.js'
+import { directory, VerificationUnavailable } from './host.js'
+import rules from './grants.cjs'
 const channel = new BroadcastChannel('gateway-v1')
 const host = directory((...args) => cindy.host.call(...args))
 async function node(method, params = {}) {
@@ -53,8 +54,12 @@ async function processQueue() {
       dirty = true
       try {
         await host.runtime(next.bot, next.topic, next.mode)
-      } catch {
-        await node('record', { receipt: next.receipt, status: 'invalid' })
+      } catch (e) {
+        await node('record', {
+          receipt: next.receipt,
+          status:
+            e instanceof VerificationUnavailable ? 'unverified' : 'invalid',
+        })
         continue
       }
       const job = await node('claim', next)
@@ -120,7 +125,16 @@ channel.onmessage = async ({ data }) => {
     channel.postMessage({ id, error: e.message })
   }
 }
-async function imageReply({ receipt, session }, args) {
+async function verifyReply(target, receipt) {
+  try {
+    await host.runtime(target.bot, target.topic, target.mode)
+  } catch (error) {
+    if (!(error instanceof VerificationUnavailable))
+      await node('record', { receipt, status: 'invalid' })
+    throw error
+  }
+}
+async function imageReply(job, args, target) {
   const { attachments, format } = args
   if (
     attachments?.length !== 1 ||
@@ -131,7 +145,47 @@ async function imageReply({ receipt, session }, args) {
   const response = await fetch('/media/' + attachments[0] + '.' + format)
   if (!response.ok) throw Error('无法读取已交接图片，请核对格式和授权')
   const bytes = new Uint8Array(await response.arrayBuffer())
-  if (!bytes.length || bytes.length > 2097152) throw Error('图片不能超过 2 MB')
+  return transferReply('image', job, bytes, format, target)
+}
+async function fileReply(job, msg, target) {
+  const { format } = msg.args
+  if (
+    !target.output ||
+    !rules.formats.includes(format) ||
+    !msg.callId ||
+    !/^gateway-out\/[a-f0-9-]{36}\/result$/.test(target.output)
+  )
+    throw Error('未授权文件回传或格式不支持')
+  const path = target.output + '.' + format
+  const result = await cindy.fs({
+    op: 'read',
+    root: 'workdir',
+    callId: msg.callId,
+    path,
+    encoding: 'base64',
+  })
+  if (
+    !result?.ok ||
+    result.path !== path ||
+    result.encoding !== 'base64' ||
+    !Number.isInteger(result.bytes) ||
+    result.bytes <= 0 ||
+    result.bytes > 2097152 ||
+    typeof result.content !== 'string'
+  )
+    throw Error('请检查本次成果是否已写入指定位置，且不超过 2 MiB')
+  const bytes = Uint8Array.from(atob(result.content), (c) => c.charCodeAt(0))
+  if (bytes.length !== result.bytes) throw Error('文件读取不完整')
+  return transferReply('file', job, bytes, format, target)
+}
+async function transferReply(
+  kind,
+  { receipt, session },
+  bytes,
+  format,
+  target,
+) {
+  if (!bytes.length || bytes.length > 2097152) throw Error('附件不能超过 2 MiB')
   let transfer
   for (
     let offset = 0, index = 0;
@@ -142,7 +196,7 @@ async function imageReply({ receipt, session }, args) {
     let binary = ''
     for (let n = 0; n < part.length; n += 8192)
       binary += String.fromCharCode(...part.subarray(n, n + 8192))
-    const result = await node('image-part', {
+    const result = await node(kind + '-part', {
       receipt,
       session,
       transfer,
@@ -151,7 +205,8 @@ async function imageReply({ receipt, session }, args) {
     })
     transfer = result.transfer
   }
-  return node('image-reply', { receipt, session, transfer, format })
+  await verifyReply(target, receipt)
+  return node(kind + '-reply', { receipt, session, transfer, format })
 }
 async function start() {
   try {
@@ -183,7 +238,7 @@ cindy.onHostMessage(async (msg) => {
   try {
     const ctx = msg.args?.session_context
     if (
-      !['reply', 'reply_image'].includes(msg.tool) ||
+      !['reply', 'reply_image', 'reply_file'].includes(msg.tool) ||
       !ctx?.session_id ||
       ctx.device_id ||
       ctx.archived ||
@@ -200,13 +255,15 @@ cindy.onHostMessage(async (msg) => {
       session: args.session,
       receipt: args.receipt,
     })
-    await host.runtime(target.bot, target.topic, target.mode)
+    await verifyReply(target, args.receipt)
     if (msg.tool === 'reply_image' && !target.images)
       throw Error('会话未开启图片回传')
     const result =
       msg.tool === 'reply_image'
-        ? await imageReply(args, msg.args)
-        : await node('reply', args)
+        ? await imageReply(args, msg.args, target)
+        : msg.tool === 'reply_file'
+          ? await fileReply(args, msg, target)
+          : await node('reply', args)
     await cindy.send({ ...response, ok: true, result })
   } catch (e) {
     await cindy.send({

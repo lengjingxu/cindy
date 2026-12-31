@@ -1,6 +1,7 @@
 const { randomUUID } = require('node:crypto')
 const { realpathSync, statSync } = require('node:fs')
 const { isAbsolute } = require('node:path')
+const { validateGrant, formats } = require('../grants.cjs')
 class Refusal extends Error {}
 function requireValue(value, message = '请求无效') {
   if (!value) throw new Refusal(message)
@@ -11,8 +12,10 @@ const identifier = (s) =>
   s.length > 0 &&
   s.length <= 256 &&
   !/[\x00-\x20]/.test(s)
+const expired = (c) => !!c.grant?.expiresAt && c.grant.expiresAt <= Date.now()
 const permitted = (c, sender) =>
   !c.left &&
+  !expired(c) &&
   c.topic &&
   (c.access === 'all' || (c.access === 'members' && c.members.includes(sender)))
 const fresh = (m) => m.time + (m.testVersion ? 300000 : 3600000) > Date.now()
@@ -22,7 +25,7 @@ const eligible = (c, m) =>
       !c.left &&
       c.access === 'off' &&
       c.version === m.testVersion
-    : permitted(c, m.sender)
+    : permitted(c, m.sender) && (!c.grant || m.grantVersion === c.version)
 const pendingTest = (c) =>
   c.messages.some(
     (m) =>
@@ -43,7 +46,46 @@ class Router {
         if (m.testVersion && ['queued', 'waiting'].includes(m.status))
           m.status = 'revoked'
       }
+    this.expireGrants()
     for (const app of this.data.apps) if (app.enabled) this.start(app)
+  }
+  audit(c, reason) {
+    c.audit ??= []
+    c.audit.unshift({
+      time: Date.now(),
+      version: c.version,
+      reason,
+      access: c.access,
+      count: c.access === 'members' ? c.members.length : 0,
+      members: c.access === 'members' ? [...c.members] : undefined,
+      profile: c.grant?.profile,
+      topic: c.topic?.slice(0, 8),
+      images: c.images,
+      files: !!c.files,
+      expiresAt: c.grant?.expiresAt,
+      actions: c.grant?.actions,
+    })
+    c.audit.length = Math.min(20, c.audit.length)
+  }
+  expireGrants() {
+    clearTimeout(this.expiryTimer)
+    let changed = false,
+      earliest = Infinity
+    for (const c of this.data.chats) {
+      if (c.access === 'off' || !c.grant?.expiresAt) continue
+      if (expired(c)) {
+        this.pause(c, 'expired')
+        changed = true
+      } else earliest = Math.min(earliest, c.grant.expiresAt)
+    }
+    if (earliest !== Infinity) {
+      this.expiryTimer = setTimeout(
+        () => this.expireGrants(),
+        Math.min(2147483647, Math.max(1, earliest - Date.now())),
+      )
+      this.expiryTimer.unref()
+    }
+    if (changed) this.save()
   }
   save() {
     this.vault.save(this.data)
@@ -109,7 +151,8 @@ class Router {
       status: guard((s) => {
         live.status = s
         this.notify()
-        if (s === 'online' && a.platform === 'feishu') void this.sync({ id: a.id })
+        if (s === 'online' && a.platform === 'feishu')
+          void this.sync({ id: a.id })
       }),
       receive: guard((m) => this.receive(a, m)),
       join: guard((chat, name) => {
@@ -165,16 +208,22 @@ class Router {
     this.live.delete(id)
     channel?.client?.close()
   }
-  pause(c) {
+  pause(c, reason = 'paused') {
     c.version++
     c.access = 'off'
     for (const m of c.messages)
       if (['queued', 'dispatching', 'waiting'].includes(m.status))
         m.status = 'revoked'
+    if (reason) {
+      this.audit(c, reason)
+      c.grant = undefined
+      c.files = false
+      c.images = false
+    }
   }
   suspend({ id }) {
     const c = this.chat(id)
-    this.pause(c)
+    this.pause(c, 'revoked')
     this.save()
     return { id }
   }
@@ -253,6 +302,8 @@ class Router {
     members,
     alias,
     images,
+    files = false,
+    grant,
     mode,
   }) {
     const c = this.chat(id),
@@ -294,18 +345,44 @@ class Router {
         throw new Refusal('项目目录需要是本机已有的绝对路径')
       }
     }
-    this.pause(c)
-    Object.assign(c, {
+    const active = access !== 'off'
+    if (active) {
+      const error = validateGrant(grant, mode, dir, images, files)
+      requireValue(!error, error)
+    }
+    const draft = structuredClone(c)
+    this.pause(draft, null)
+    Object.assign(draft, {
       access,
       images: images === true,
+      files: active && files === true,
+      grant:
+        active && grant
+          ? {
+              profile: grant.profile,
+              actions: [...new Set(grant.actions)],
+              expiresAt: grant.expiresAt,
+            }
+          : undefined,
       mode: mode || '',
       topic,
       folder: dir,
       members: [...new Set(members)],
       alias: alias.trim().slice(0, 100),
     })
-    if (topic) this.data.bound[topic] = id
-    this.save()
+    this.audit(draft, active ? 'granted' : 'paused')
+    const bound = topic ? { ...this.data.bound, [topic]: id } : this.data.bound
+    this.vault.save({
+      ...this.data,
+      bound,
+      chats: this.data.chats.map((x) => (x === c ? draft : x)),
+    })
+    // Keep live message references so in-flight receipts see the revocation.
+    this.pause(c, null)
+    Object.assign(c, { ...draft, messages: c.messages })
+    this.data.bound = bound
+    this.expireGrants()
+    this.notify()
     return { id }
   }
   receive(a, m) {
@@ -320,6 +397,7 @@ class Router {
     const key = JSON.stringify([a.id, m.mid])
     if (this.data.seen.includes(key)) return
     const c = this.discover(a, m.kind, m.chat)
+    if (c.access !== 'off' && expired(c)) this.pause(c, 'expired')
     const time = Date.now()
     const status =
       m.text.length > 12000
@@ -337,6 +415,12 @@ class Router {
       sender: m.sender,
       text: m.text.slice(0, 12000),
       status,
+      ...(status === 'queued' && c.grant
+        ? { grantVersion: c.version, profile: c.grant.profile }
+        : {}),
+      ...(status === 'queued' && c.files
+        ? { output: 'gateway-out/' + randomUUID() + '/result' }
+        : {}),
       receipt: randomUUID(),
     })
     this.trim(c)
@@ -396,6 +480,8 @@ class Router {
     throw new Refusal('回执不存在')
   }
   candidate() {
+    if (this.data.chats.some((c) => c.access !== 'off' && expired(c)))
+      this.expireGrants()
     for (const c of this.data.chats) {
       const m = c.messages.find((x) => x.status === 'queued' && fresh(x))
       if (m)
@@ -427,6 +513,9 @@ class Router {
       receipt,
       topic,
       images: c.images,
+      output: m.output,
+      grant: c.grant,
+      version: c.version,
       folder: c.folder,
       platform: a.platform,
       kind: c.kind,
@@ -436,9 +525,14 @@ class Router {
   }
   record({ receipt, status }) {
     const { c, m } = this.locate(receipt)
-    if (m.status === 'queued' && status === 'invalid') {
+    if (m.status === 'queued' && status === 'unverified')
+      m.status = 'unverified'
+    else if (
+      ['queued', 'dispatching', 'waiting'].includes(m.status) &&
+      status === 'invalid'
+    ) {
       m.status = status
-      this.pause(c)
+      this.pause(c, 'invalid')
     } else if (
       m.status === 'dispatching' &&
       ['waiting', 'unknown'].includes(status)
@@ -462,17 +556,24 @@ class Router {
       bot: a.bot,
       topic: c.topic,
       images: !m.testVersion && c.images,
+      output: !m.testVersion && c.files && c.grant ? m.output : undefined,
       mode: c.mode,
     }
   }
   async reply(p, image) {
-    this.check(p)
+    const target = this.check(p)
     const { c, m, a } = this.locate(p.receipt)
     const live = this.live.get(a.id)
     requireValue(live?.status === 'online', '应用未连接')
     if (m.testVersion)
       requireValue(!image && p.text === '联调成功', '测试仅允许回传固定文字')
-    if (image) requireValue(c.images, '会话未开启图片回传')
+    const file = image?.kind === 'file'
+    if (file)
+      requireValue(
+        target.output && formats.includes(image.format),
+        '会话未开启文件回传',
+      )
+    else if (image) requireValue(c.images, '会话未开启图片回传')
     else {
       requireValue(
         typeof p.text === 'string' &&
@@ -494,8 +595,9 @@ class Router {
     m.status = 'sending'
     this.save()
     try {
-      if (image) await live.client.image(c.chat, image, valid)
-      else await live.client.reply(c.chat, p.text)
+      if (file) await live.client.file(c.chat, image, valid)
+      else if (image) await live.client.image(c.chat, image, valid)
+      else await live.client.reply(c.chat, p.text, valid)
     } catch {
       m.status = 'unknown'
       this.save()
@@ -505,7 +607,8 @@ class Router {
     c.updated = Date.now()
     c.messages.push({
       time: c.updated,
-      text: image ? '[图片]' : p.text,
+      text: file ? '[文件] result.' + image.format : image ? '[图片]' : p.text,
+      grantVersion: m.grantVersion,
       status: 'sent',
     })
     this.trim(c)
@@ -531,11 +634,25 @@ class Router {
     )
     const chats = this.data.chats
       .filter((c) => c.app === app)
-      .map((chat) => {
-        const { messages, ...c } = chat
+      .map((row) => {
+        const { messages, audit, ...c } = row
         return {
           ...c,
-          testing: pendingTest(chat),
+          ...(c.id === chat
+            ? {
+                audit,
+                senders: [
+                  ...new Set(
+                    messages
+                      .slice()
+                      .reverse()
+                      .filter((m) => m.sender && !m.testVersion)
+                      .map((m) => m.sender),
+                  ),
+                ].slice(0, 16),
+              }
+            : {}),
+          testing: pendingTest(row),
           last: messages.at(-1)?.text.slice(0, 60),
         }
       })
@@ -545,16 +662,28 @@ class Router {
     const end = Math.max(0, list.length - (before || 0))
     const messages = list
       .slice(Math.max(0, end - 12), end)
-      .map(({ sender, time, text, status, testVersion }) => ({
-        sender,
-        time,
-        text,
-        status:
-          !fresh({ time, testVersion }) &&
-          ['queued', 'waiting'].includes(status)
-            ? 'expired'
-            : status,
-      }))
+      .map(
+        ({
+          sender,
+          time,
+          text,
+          status,
+          testVersion,
+          grantVersion,
+          profile,
+        }) => ({
+          sender,
+          grantVersion,
+          profile,
+          time,
+          text,
+          status:
+            !fresh({ time, testVersion }) &&
+            ['queued', 'waiting'].includes(status)
+              ? 'expired'
+              : status,
+        }),
+      )
     return { apps, chats, messages, more: end > 12 }
   }
 }
