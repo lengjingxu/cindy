@@ -76,12 +76,25 @@ public final class Probe extends Instrumentation {
         check(!Gateway.paired(ctx), "clean debug fixture");
         String qr = args.getString("qr");
         String[] parts = qr.split(":");
-        parts[4] = (parts[4].startsWith("a") ? "b" : "a") + parts[4].substring(1);
-        try {
-          Gateway.pair(ctx, String.join(":", parts));
-          throw new AssertionError("accepted a mismatched pin");
-        } catch (javax.net.ssl.SSLHandshakeException expected) {
-          check(!Gateway.paired(ctx), "no link on pin mismatch");
+        if (parts[1].equals("1")) {
+          parts[4] = (parts[4].startsWith("a") ? "b" : "a") + parts[4].substring(1);
+          try {
+            Gateway.pair(ctx, String.join(":", parts));
+            throw new AssertionError("accepted a mismatched pin");
+          } catch (javax.net.ssl.SSLHandshakeException expected) {
+            check(!Gateway.paired(ctx), "no link on pin mismatch");
+          }
+        } else {
+          check(Relay.valid(parts), "relay QR");
+          parts[5] = (parts[5].startsWith("a") ? "b" : "a") + parts[5].substring(1);
+          try {
+            Gateway.pair(ctx, String.join(":", parts));
+            throw new AssertionError("incorrect key");
+          } catch (Gateway.Problem expected) {
+            check(
+                expected.getMessage().contains("配对已失效") && !Gateway.paired(ctx),
+                "reject wrong key");
+          }
         }
         Gateway.pair(ctx, qr);
         try {

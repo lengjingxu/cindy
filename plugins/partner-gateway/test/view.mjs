@@ -201,6 +201,40 @@ try {
     { platform: 'voice', host: '192.168.0.23', bot: 'a', name: '运营' },
   )
   await button('取消扫码').click()
+  await page.getByLabel('连接方式').selectOption('relay')
+  await page.getByLabel('中转域名').fill('devices.example.com')
+  await page.setViewportSize({ width: 320, height: 640 })
+  await page.getByLabel('中转域名').blur()
+  await page.setViewportSize({ width: 320, height: 760 })
+  await page.screenshot({ path: out + '/relay.png', animations: 'disabled' })
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await page.screenshot({
+    path: out + '/relay-dark.png',
+    animations: 'disabled',
+  })
+  await page.emulateMedia({ colorScheme: 'light' })
+  await page.setViewportSize({ width: 320, height: 640 })
+  assert.ok(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  )
+  await button('获取二维码').click()
+  await page.getByText(/小伴中长按小脸/).waitFor()
+  assert.deepEqual(
+    await page.evaluate(
+      () => window.calls.filter((x) => x.method === 'begin').at(-1).params,
+    ),
+    {
+      platform: 'voice',
+      transport: 'relay',
+      host: 'devices.example.com',
+      bot: 'a',
+      name: '运营',
+    },
+  )
+  await button('取消扫码').click()
+  await page.setViewportSize({ width: 1080, height: 740 })
   await button('企业微信').click()
   await button('关联已有').click()
   assert.equal(await page.locator('input[type=password]').count(), 1)

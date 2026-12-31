@@ -7,19 +7,27 @@ const output = (data) =>
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...data }) + '\n')
 const transfers = new (require('./images.cjs').Transfers)()
 const voice = require('./voice.cjs')
-let router,
+let seed,
+  router,
   scan,
   generation = 0
 async function handle({ method, params: p = {}, cindy }) {
   if (method === 'open') {
-    if (!router)
+    if (!router) {
+      seed = cindy?.secrets?.vault_key
       router = new Router(storage(cindy?.secrets?.vault_key), channels, () =>
         output({ method: 'changed', params: {} }),
       )
+    }
     return { ready: true }
   }
   if (method === 'voice-addresses') return voice.addresses()
   requireValue(router, '请先初始化本机网关')
+  if (method === 'relay-fingerprint')
+    return {
+      fingerprint: require('./voice-relay.cjs').identity(seed, p.host)
+        .fingerprint,
+    }
   if (
     ['image-part', 'image-reply', 'file-part', 'file-reply'].includes(method)
   ) {
@@ -36,7 +44,7 @@ async function handle({ method, params: p = {}, cindy }) {
     scan = undefined
     const q =
       p.platform === 'voice'
-        ? await voice.begin(p, router)
+        ? await voice.begin(p, router, seed)
         : await channels.begin(p.platform)
     if (version !== generation) {
       q.cancel?.()

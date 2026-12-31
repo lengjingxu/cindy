@@ -9,6 +9,7 @@ const {
 } = require('node:crypto')
 const forge = require('node-forge')
 const { requireValue } = require('./router.cjs')
+const relay = require('./voice-relay.cjs')
 const starting = new Map()
 
 function addresses() {
@@ -180,7 +181,10 @@ function endpoint(config, external) {
     },
   }
 }
-async function begin({ host, name, bot }, router) {
+async function begin({ host, name, bot, transport }, router, seed) {
+  if (transport === 'relay')
+    return relay.begin({ host, name, bot }, router, seed)
+  requireValue(transport === undefined, '不支持此连接方式')
   requireValue(addresses().includes(host), '请选择本机局域网地址')
   requireValue(name?.trim() && bot, '请填写名称并选择伙伴')
   const config = identity(host),
@@ -231,6 +235,8 @@ async function begin({ host, name, bot }, router) {
 }
 function connect(app, events) {
   const config = JSON.parse(app.secret)
+  if (config.transport === 'relay')
+    return relay.connect(config, app.external, events)
   const existing = starting.get(app.external)
   const server = existing || endpoint(config, app.external)
   server.attach(events)
