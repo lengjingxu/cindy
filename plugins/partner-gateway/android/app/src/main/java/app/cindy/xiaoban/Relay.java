@@ -16,12 +16,16 @@ final class Relay {
   private final String id = UUID.randomUUID().toString();
   private final SecretKeySpec key;
 
+  static boolean validHost(String host) {
+    return host.length() <= 200
+        && host.matches("(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}");
+  }
+
   static boolean valid(String[] p) {
     return p.length == 6
         && p[0].equals("xiaoban")
         && p[1].equals("2")
-        && p[2].length() <= 200
-        && p[2].matches("(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}")
+        && validHost(p[2])
         && p[3].matches("[0-9a-f]{32}")
         && p[4].matches("[0-9a-f]{64}")
         && p[5].matches("[0-9a-f]{64}");

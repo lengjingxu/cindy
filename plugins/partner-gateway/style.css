@@ -211,6 +211,12 @@ main > .error {
   gap: 12px;
   padding: 24px;
 }
+.invite {
+  font: 600 clamp(14px, 4.25vw, 18px)/1.6 ui-monospace, monospace;
+  color: var(--foreground);
+  user-select: text;
+  white-space: nowrap;
+}
 .center > svg {
   width: 36px;
   height: 36px;

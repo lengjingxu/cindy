@@ -128,6 +128,49 @@ function ErrorLine({ text }) {
     </p>
   ) : null
 }
+function PairCode({ scan }) {
+  const [copied, setCopied] = useState(false)
+  const [error, setError] = useState('')
+  const value = scan.manualCode || scan.url
+  return (
+    <>
+      {scan.manualCode && (
+        <code className="invite" aria-label="手动配对码">
+          {scan.manualCode}
+        </code>
+      )}
+      <Button
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(value)
+            setCopied(true)
+            setError('')
+          } catch {
+            setError('无法复制，请选中下方内容手动复制')
+          }
+        }}
+      >
+        {copied ? <Check /> : <Copy />}
+        {copied
+          ? '已复制'
+          : scan.manualCode
+            ? '复制配对码'
+            : '复制完整配对信息'}
+      </Button>
+      {error && (
+        <>
+          <ErrorLine text={error} />
+          <textarea
+            aria-label="配对信息"
+            readOnly
+            value={value}
+            onFocus={(e) => e.target.select()}
+          />
+        </>
+      )}
+    </>
+  )
+}
 function Account({ app, bots, close, saved }) {
   const [name, setName] = useState(app?.name || ''),
     [bot, setBot] = useState(app?.bot || ''),
@@ -244,10 +287,11 @@ function Account({ app, bots, close, saved }) {
       {scan ? (
         <div className="center">
           <canvas ref={canvas} aria-label="扫码授权" />
-          <h3>用{label[platform]}扫码</h3>
+          <h3>{voice ? '连接小伴' : '用' + label[platform] + '扫码'}</h3>
+          {voice && <PairCode key={scan.id} scan={scan} />}
           <p>
             {voice
-              ? '在小伴中长按小脸，选择扫码配对。二维码三分钟内有效，请勿转发。'
+              ? '在小伴中长按小脸，选择扫码配对或输入配对码。三分钟内有效，仅可使用一次，请勿转发。'
               : '在手机上确认创建和关联。此二维码仅用于本次授权。'}
           </p>
           <Button onClick={() => setScan(null)}>取消扫码</Button>

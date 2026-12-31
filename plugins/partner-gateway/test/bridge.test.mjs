@@ -230,3 +230,104 @@ test('bundled worker starts on a clean HOME and rejects absent host credentials'
   assert.deepEqual(replies.find((x) => x.id === 2).result.apps, [])
   assert(!result.stdout.includes('a'.repeat(64)))
 })
+
+test('only a private local chat can render an invitation and its text result contains no pairing material', async () => {
+  const fixture = await build({
+    entryPoints: ['main.js'],
+    define: { 'process.env.XIAOBAN_RELAY_HOST': '"devices.example.com"' },
+    write: false,
+    bundle: true,
+    format: 'iife',
+  })
+  let onHost,
+    reply,
+    count = 0
+  const marker = 'TEST-C0DE-0000-0000-0000'
+  const cindy = {
+    onHostMessage: (fn) => {
+      onHost = fn
+    },
+    send: async (msg) => {
+      reply = msg
+    },
+    host: {
+      call: async (_, method) => {
+        assert.equal(method, 'list_teammates')
+        return {
+          content: [
+            {
+              text: JSON.stringify({
+                ok: true,
+                teammates: [{ id: 'bot', name: '伙伴', status: 'active' }],
+              }),
+            },
+          ],
+        }
+      },
+    },
+    node: {
+      request: async ({ method, params }) => {
+        if (method === 'open') return { ok: true, result: { ready: true } }
+        if (method === 'candidate') return { ok: true, result: {} }
+        assert.equal(method, 'device-invite')
+        assert.equal(params.host, 'devices.example.com')
+        assert.equal(params.session, 's')
+        count++
+        return {
+          ok: true,
+          result: {
+            manualCode: marker,
+            modules: '00',
+            expires: Date.now() + 180000,
+          },
+        }
+      },
+    },
+  }
+  runInNewContext(fixture.outputFiles[0].text, {
+    cindy,
+    BroadcastChannel: class {
+      postMessage() {}
+    },
+    fetch: async () => Response.json([{ key: 'vault_key', saved: true }]),
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+  const call = async (patch = {}, bot = 'bot') => {
+    await onHost({
+      type: 'tool-call',
+      callId: 'pair',
+      tool: 'pair_xiaoban',
+      args: {
+        bot,
+        name: '手机',
+        session_context: {
+          session_id: 's',
+          task_kind: 'chat',
+          workdir_is_local: true,
+          workdir_is_read_only: false,
+          ...patch,
+        },
+      },
+    })
+    return reply
+  }
+  for (const patch of [
+    { task_kind: 'im' },
+    { task_kind: 'companion' },
+    { task_kind: 'scheduler' },
+    { workdir_is_read_only: true },
+    { workdir_is_local: false },
+    { device_id: 'remote' },
+    { session_id: '' },
+    { hidden: true },
+    { archived: true },
+  ]) {
+    assert.equal((await call(patch)).ok, false)
+  }
+  assert.equal((await call({}, 'unavailable')).ok, false)
+  assert.equal(count, 0)
+  const result = (await call()).result
+  assert.equal(count, 1)
+  assert.equal(result._meta.pair.manualCode, marker)
+  assert.ok(!JSON.stringify(result.content).includes(marker))
+})

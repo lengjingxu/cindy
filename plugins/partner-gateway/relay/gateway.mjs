@@ -1,4 +1,5 @@
 import { test } from 'node:test'
+import { spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import {
   randomUUID,
@@ -82,6 +83,33 @@ test(
     const [scheme, v, domain, room, access, pairKey] = q.url.split(':')
     assert.deepEqual([scheme, v, domain], ['xiaoban', '2', host])
     assert.ok(!q.url.includes(good.owner))
+    assert.match(
+      q.manualCode,
+      /^[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){4}$/,
+    )
+    assert.ok(q.expires > Date.now() && q.expires <= Date.now() + 180000)
+    assert.ok(!q.url.includes(q.manualCode))
+    if (process.env.XIAOBAN_AVD) {
+      assert.match(process.env.XIAOBAN_AVD, /^emulator-\d+$/)
+      const probe = spawnSync(
+        'adb',
+        ['-s', process.env.XIAOBAN_AVD, 'shell', '-T'],
+        {
+          encoding: 'utf8',
+          timeout: 20000,
+          input:
+            'am instrument --user 0 -w -e deriveOnly 1 -e manual ' +
+            q.manualCode +
+            ' -e qr ' +
+            q.url +
+            ' app.cindy.xiaoban.debug.test/app.cindy.xiaoban.Probe\n',
+        },
+      )
+      assert.ok(
+        probe.status === 0 && probe.stdout.includes('manual invite OK PASS'),
+        'Android manual entry must produce exactly the QR payload',
+      )
+    }
     function send(key, data, id = randomUUID(), signal) {
       const aad = 'xiaoban:2:' + room + ':' + id + ':'
       const iv = randomBytes(12)
@@ -211,7 +239,14 @@ test(
       await assert.rejects(router.reply(reply))
     }
     const view = JSON.stringify(router.view({ app: c.app, chat: c.id }))
-    for (const secret of [seed, access, token, good.owner, pairKey])
+    for (const secret of [
+      seed,
+      access,
+      token,
+      good.owner,
+      pairKey,
+      q.manualCode,
+    ])
       assert.ok(!view.includes(secret))
   },
 )

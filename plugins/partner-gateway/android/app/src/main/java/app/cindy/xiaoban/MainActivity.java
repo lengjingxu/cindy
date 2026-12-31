@@ -172,6 +172,17 @@ public final class MainActivity extends Activity {
                 .show();
         });
     content.addView(link);
+    if (!paired) {
+      Button code = new Button(this);
+      code.setText("输入配对码");
+      code.setOnClickListener(
+          v -> {
+            menu.dismiss();
+            stopService(new Intent(this, EarService.class));
+            startActivity(new Intent(this, PairActivity.class).putExtra("manual", true));
+          });
+      content.addView(code);
+    }
     if (!EarService.lastReply.isEmpty()) {
       TextView last = new TextView(this);
       last.setText(getString(R.string.last, EarService.lastReply));

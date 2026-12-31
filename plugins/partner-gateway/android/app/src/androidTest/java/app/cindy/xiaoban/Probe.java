@@ -70,7 +70,25 @@ public final class Probe extends Instrumentation {
     Context ctx = getTargetContext();
     StringBuilder cases = new StringBuilder();
     try {
-      if (args.containsKey("qr")) {
+      if (args.containsKey("deriveOnly")) {
+        String qr = args.getString("qr");
+        String host = qr.split(":")[2];
+        String manual = args.getString("manual");
+        check(qr.equals(Invite.parse(host, manual)), "manual to QR");
+        check(
+            qr.equals(
+                Invite.parse(host, manual.toLowerCase(java.util.Locale.ROOT).replace("-", " "))),
+            "lower case and spaces");
+        check(qr.equals(Invite.parse("", qr)), "full invite");
+        for (String bad : new String[] {"", "1234", manual + "0"}) {
+          try {
+            Invite.parse(host, bad);
+            throw new AssertionError("bad manual entry accepted");
+          } catch (Gateway.Problem expected) {
+          }
+        }
+        cases.append("manual invite OK ");
+      } else if (args.containsKey("qr")) {
         // A previous isolated run may have been interrupted after pairing.
         Gateway.forget(ctx);
         check(!Gateway.paired(ctx), "clean debug fixture");

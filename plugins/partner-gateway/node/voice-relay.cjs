@@ -258,18 +258,35 @@ function endpoint(config, external) {
   }
 }
 
+// A human-readable 100-bit random invitation. HMAC labels separate the public
+// room, relay admission and end-to-end pairing key. Neither the invitation
+// nor the pairing key is part of the saved device configuration.
+function invitation(host) {
+  const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+  const code = Array.from(randomBytes(20), (n) => alphabet[n & 31]).join('')
+  const derive = (label) =>
+    createHmac('sha256', code)
+      .update('xiaoban:invite:1:' + host + ':' + label)
+      .digest('hex')
+  return {
+    manualCode: code.match(/.{4}/g).join('-'),
+    room: derive('room').slice(0, 32),
+    access: derive('access'),
+    key: derive('pair'),
+  }
+}
+
 async function begin({ host, name, bot }, router, seed) {
   requireValue(name?.trim() && bot, '请填写名称并选择伙伴')
   const { owner } = identity(seed, host)
-  const external = randomUUID(),
-    access = secret(),
-    key = secret()
+  const external = randomUUID()
+  const { manualCode, room, access, key } = invitation(host)
   const config = {
     transport: 'relay',
     host,
     owner,
     verifier: digest(access),
-    room: randomBytes(16).toString('hex'),
+    room,
     key: secret(),
   }
   const server = endpoint(config, external)
@@ -281,9 +298,10 @@ async function begin({ host, name, bot }, router, seed) {
     }
     clearTimeout(timer)
   }
+  const expires = Date.now() + 180000
   server.pair({
     key,
-    until: Date.now() + 180000,
+    until: expires,
     cancel,
     accept() {
       starting.set(external, server)
@@ -312,6 +330,8 @@ async function begin({ host, name, bot }, router, seed) {
       : new Refusal('无法连接中转，请检查域名、网络和证书')
   }
   return {
+    expires,
+    manualCode,
     url: ['xiaoban', '2', host, config.room, access, key].join(':'),
     platform: 'voice',
     interval: 1,

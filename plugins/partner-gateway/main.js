@@ -237,6 +237,45 @@ cindy.onHostMessage(async (msg) => {
   if (msg.type !== 'tool-call') return
   const response = { type: 'tool-result', callId: msg.callId }
   try {
+    if (['pair_xiaoban', 'refresh_xiaoban'].includes(msg.tool)) {
+      const { session_context: ctx, bot, name } = msg.args
+      if (
+        !ctx?.session_id ||
+        ctx.device_id ||
+        !ctx.workdir_is_local ||
+        ctx.workdir_is_read_only !== false ||
+        ctx.task_kind !== 'chat' ||
+        ctx.hidden ||
+        ctx.archived
+      )
+        throw Error('请从本人本机的普通任务发起配对')
+      const domain = process.env.XIAOBAN_RELAY_HOST
+      if (!domain) throw Error('请先为插件配置中转域名')
+      if (typeof name !== 'string' || !name.trim() || name.length > 40)
+        throw Error('请填写设备名称')
+      const target = (await host.bots()).find((b) => b.id === bot)
+      if (!target || !(await open())) throw Error('请检查本机伙伴和网关状态')
+      const payload = await node('device-invite', {
+        session: ctx.session_id,
+        bot,
+        name: name.trim(),
+        host: domain,
+      })
+      const result = {
+        content: [{ type: 'text', text: '已打开小伴配对卡，配对后保持暂停。' }],
+        _meta: {
+          pair: {
+            ...payload,
+            bot,
+            name: name.trim(),
+            partner: target.name,
+            domain,
+          },
+        },
+      }
+      await cindy.send({ ...response, ok: true, result })
+      return
+    }
     if (msg.tool === 'relay_fingerprint') {
       if (!(await open())) throw Error('请先打开伙伴网关初始化本机存储')
       const result = await node('relay-fingerprint', { host: msg.args.host })
