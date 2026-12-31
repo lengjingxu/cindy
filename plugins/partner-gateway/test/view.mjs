@@ -56,27 +56,39 @@ try {
                   id: 'room-002',
                   chat: 'member-b',
                   name: '王晨',
-                  last: '新店开业清单',
+                  last: '你好',
+                  topic: 't-2',
+                  mode: 'ask',
                   kind: 'dm',
                   access: 'off',
                 },
               ]
             : [],
-          messages: params.chat
-            ? [
-                {
-                  sender: 'member-a',
-                  time: Date.now(),
-                  text: '请整理周报',
-                  status: 'done',
-                },
-                {
-                  time: Date.now(),
-                  text: '已整理本周门店销售和库存数据，周五更新的两项已标注。',
-                  status: 'sent',
-                },
-              ]
-            : [],
+          messages:
+            params.chat === 'room-002'
+              ? [
+                  {
+                    sender: 'member-b',
+                    time: 1,
+                    text: '你好',
+                    status: 'paused',
+                  },
+                ]
+              : params.chat
+                ? [
+                    {
+                      sender: 'member-a',
+                      time: Date.now(),
+                      text: '请整理周报',
+                      status: 'done',
+                    },
+                    {
+                      time: Date.now(),
+                      text: '已整理本周门店销售和库存数据，周五更新的两项已标注。',
+                      status: 'sent',
+                    },
+                  ]
+                : [],
           more: false,
         },
         bots: [{ id: 'a', name: '运营伙伴' }],
@@ -142,6 +154,7 @@ try {
   await button('刷新').click()
   await page.getByText('上海门店协作群', { exact: true }).first().click()
   await page.getByText('已整理本周', { exact: false }).waitFor()
+  assert.equal(await button('测试私聊回传').count(), 0)
   await page.screenshot({ path: out + '/desktop.png' })
   await button('会话设置').click()
   await page.getByText('话题执行权限', { exact: false }).waitFor()
@@ -177,6 +190,48 @@ try {
   assert.equal(
     await page.getByText('上海门店协作群', { exact: true }).count(),
     0,
+  )
+  await page.getByText('王晨', { exact: true }).click()
+  const testReply = button('测试私聊回传')
+  await testReply.click()
+  const confirm = button('仅发一次「联调成功」')
+  await confirm.waitFor()
+  assert.ok((await confirm.boundingBox()).height >= 44)
+  assert.ok(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth))
+  await page.screenshot({ path: out + '/private-dark.png' })
+  await button('取消').click()
+  assert.equal(
+    await page.evaluate(() =>
+      window.calls.some((c) => c.method === 'testReply'),
+    ),
+    false,
+  )
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' })
+  await page.setViewportSize({ width: 692, height: 620 })
+  await testReply.focus()
+  await page.keyboard.press('Enter')
+  await confirm.waitFor()
+  await page.screenshot({ path: out + '/private-light.png' })
+  await confirm.evaluate((el) => {
+    el.click()
+    el.click()
+  })
+  await dialog.waitFor({ state: 'detached' })
+  assert.deepEqual(
+    await page.evaluate(() =>
+      window.calls.filter((c) => c.method === 'testReply').map((c) => c.params),
+    ),
+    [
+      {
+        id: 'room-002',
+        version: 1,
+        bot: 'a',
+        topic: 't-2',
+        mode: 'ask',
+        sender: 'member-b',
+        time: 1,
+      },
+    ],
   )
   assert.deepEqual(errors, [])
   console.log(

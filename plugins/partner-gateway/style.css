@@ -415,6 +415,15 @@ nav {
   background: var(--background);
   z-index: 1;
 }
+.test-confirm {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  overflow-wrap: anywhere;
+}
+.test-confirm footer {
+  flex-wrap: wrap;
+}
 .modal form {
   padding: 18px 20px;
   gap: 14px;
@@ -533,6 +542,10 @@ footer {
   }
   button {
     min-height: 36px;
+  }
+  .test-confirm button,
+  .test-reply {
+    min-height: 44px;
   }
   .summary h2 {
     font-size: 15px;

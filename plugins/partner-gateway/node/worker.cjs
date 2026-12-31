@@ -56,6 +56,7 @@ async function handle({ method, params: p = {}, cindy }) {
     [
       'view',
       'config',
+      'testReply',
       'suspend',
       'update',
       'sync',
