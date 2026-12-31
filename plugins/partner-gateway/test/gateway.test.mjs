@@ -411,6 +411,28 @@ test('missing execution policy cannot activate a conversation', () => {
   const { config } = fixture()
   assert.throws(() => config({ mode: '' }), /权限/)
 })
+test('Feishu sync uses the same app for connection and manual worker requests', async () => {
+  const { r, app, state, events, channels } = fixture()
+  let groups = [{ chat: 'joined', name: 'Group A' }]
+  channels.connect = (a, e) => {
+    events[a.id] = e
+    return { start: async () => {}, groups: async () => groups }
+  }
+  const { id } = r.associate(
+    { bot: 'a', name: 'Feishu', external: 'two', platform: 'feishu' },
+    'example',
+  )
+  events[id].status('online')
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(r.view({ app: id }).chats.map((x) => x.chat), ['joined'])
+  groups = [{ chat: 'new', name: 'Group B' }]
+  await r.sync({ id })
+  assert.equal(r.view({ app: id }).apps.find((a) => a.id === id).sync, 'done')
+  assert.equal(state.chats.find((x) => x.chat === 'joined').left, true)
+  assert.equal(state.chats.find((x) => x.chat === 'new').access, 'off')
+  assert.equal(r.view({ app }).chats.length, 1)
+  await assert.rejects(r.sync({ id: 'missing' }), /应用未连接/)
+})
 test('Feishu API paginates groups and routes both reply types only to selected chat', async (t) => {
   const { connect } = (await import('../node/channels.cjs')).default
   const channel = connect(

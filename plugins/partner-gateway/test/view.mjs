@@ -1,7 +1,7 @@
 import { chromium } from 'playwright-core'
 import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, readFileSync } from 'node:fs'
 const browser = await chromium.launch({ channel: 'chrome', headless: true })
 const errors = []
 const out = resolve('dist-test')
@@ -94,11 +94,44 @@ try {
   })
   await page.goto('https://test.local/index.html')
   const button = (name) => page.getByRole('button', { name, exact: true })
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' })
   await button('添加应用').click()
   await page.getByLabel('应用名称').fill('运营')
   await page.getByLabel('关联伙伴').selectOption('a')
   await button('获取二维码').click()
   await page.locator('canvas').waitFor()
+  const manifest = JSON.parse(readFileSync('dist/ghost.json', 'utf8'))
+  await page.setViewportSize({ width: 692, height: manifest.settingsHeight })
+  const dialog = page.getByRole('dialog')
+  assert.equal(
+    await dialog.evaluate((el) => getComputedStyle(el).backgroundColor),
+    'rgb(255, 255, 255)',
+  )
+  const hostTheme = await page.addStyleTag({
+    content: ':root { color-scheme: dark } body { color: #f1f3f4 }',
+  })
+  const scan = await page.locator('canvas').evaluate((el) => {
+    const dialog = el.closest('[role=dialog]')
+    const rect = el.getBoundingClientRect()
+    const close = dialog.querySelector('.center button')
+    return {
+      visible:
+        rect.top >= dialog.querySelector('header').getBoundingClientRect().bottom &&
+        rect.bottom <= dialog.getBoundingClientRect().bottom &&
+        rect.height >= 200,
+      background: getComputedStyle(dialog).backgroundColor,
+      foreground: getComputedStyle(close).color,
+      cancelVisible: close.getBoundingClientRect().bottom <= innerHeight,
+    }
+  })
+  console.log('Settings QR', scan)
+  await page.screenshot({ path: out + '/settings-qr.png', animations: 'disabled' })
+  assert.equal(scan.visible, true)
+  assert.equal(scan.cancelVisible, true)
+  assert.equal(scan.background, 'rgb(22, 23, 25)')
+  assert.equal(scan.foreground, 'rgb(241, 243, 244)')
+  await hostTheme.evaluate((el) => el.remove())
+  await page.setViewportSize({ width: 1080, height: 740 })
   await button('取消扫码').click()
   await button('关联已有').click()
   assert.equal(await page.locator('input[type=password]').count(), 1)

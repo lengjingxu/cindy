@@ -1,14 +1,16 @@
-:root {
+:where(:root) {
   color-scheme: light dark;
-  --background: #fff;
-  --foreground: #0a0a0c;
-  --signal: #d31218;
-  --muted: #f0f3f5;
-  --muted-foreground: #555b63;
-  --accent: #fceced;
-  --accent-foreground: #a00d12;
-  --border: #dce1e6;
-  --input: #89919b;
+}
+:root {
+  --background: light-dark(#fff, #161719);
+  --foreground: light-dark(#0a0a0c, #f1f3f4);
+  --signal: light-dark(#d31218, #ca242b);
+  --muted: light-dark(#f0f3f5, #25272a);
+  --muted-foreground: light-dark(#555b63, #aeb4bd);
+  --accent: light-dark(#fceced, #391d20);
+  --accent-foreground: light-dark(#a00d12, #ff969c);
+  --border: light-dark(#dce1e6, #34373c);
+  --input: light-dark(#89919b, #626970);
   --radius: 0.75rem;
   --control-radius: 8px;
   --control-height: 32px;
@@ -21,18 +23,10 @@
   color: var(--foreground);
   background: var(--background);
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #161719;
-    --foreground: #f1f3f4;
-    --signal: #ca242b;
-    --muted: #25272a;
-    --muted-foreground: #aeb4bd;
-    --accent: #391d20;
-    --accent-foreground: #ff969c;
-    --border: #34373c;
-    --input: #626970;
-  }
+main,
+.modal {
+  color: var(--foreground);
+  background: var(--background);
 }
 * {
   box-sizing: border-box;
@@ -99,7 +93,7 @@ button {
 button:hover {
   background: var(--muted);
 }
-button:active {
+button:not(:disabled):active {
   transform: scale(0.98);
 }
 button:disabled {
@@ -411,7 +405,6 @@ nav {
   width: min(460px, calc(100% - 24px));
   max-height: calc(100dvh - 32px);
   overflow: auto;
-  background: var(--background);
   border: 1px solid var(--border);
   border-radius: 16px;
   box-shadow: 0 16px 70px #0002;
@@ -551,5 +544,8 @@ footer {
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;
+  }
+  button:not(:disabled):active {
+    transform: none;
   }
 }
