@@ -1,0 +1,11 @@
+小伴 1.0.0
+Apache 2.0, see LICENSE-Apache-2.0.txt
+- Vosk Android 0.3.75 and vosk-model-small-cn-0.22, Alpha Cephei, https://alphacephei.com/vosk/
+- Java Native Access 5.18.1, JNA contributors, https://github.com/java-native-access/jna
+- ZXing Core 3.5.3, ZXing authors, https://github.com/zxing/zxing
+- Kotlin runtime 2.2.20, JetBrains, https://kotlinlang.org
+- sherpa-onnx 2.0.4, k2-fsa, https://github.com/k2-fsa/sherpa-onnx
+- VITS Mandarin model and language resources, AISHELL-3
+  https://huggingface.co/csukuangfj/icefall-tts-aishell3-vits-low-2024-04-06
+  https://www.openslr.org/93/
+ONNX Runtime, Microsoft, MIT license in LICENSE-onnxruntime.txt

@@ -6,7 +6,10 @@ const channels = require('./channels.cjs')
 const output = (data) =>
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...data }) + '\n')
 const transfers = new (require('./images.cjs').Transfers)()
-let router, scan
+const voice = require('./voice.cjs')
+let router,
+  scan,
+  generation = 0
 async function handle({ method, params: p = {}, cindy }) {
   if (method === 'open') {
     if (!router)
@@ -15,6 +18,7 @@ async function handle({ method, params: p = {}, cindy }) {
       )
     return { ready: true }
   }
+  if (method === 'voice-addresses') return voice.addresses()
   requireValue(router, '请先初始化本机网关')
   if (
     ['image-part', 'image-reply', 'file-part', 'file-reply'].includes(method)
@@ -27,12 +31,25 @@ async function handle({ method, params: p = {}, cindy }) {
     return router.reply(p, transfers.take(p, kind))
   }
   if (method === 'begin') {
-    const q = await channels.begin(p.platform)
+    const version = ++generation
+    scan?.cancel?.()
+    scan = undefined
+    const q =
+      p.platform === 'voice'
+        ? await voice.begin(p, router)
+        : await channels.begin(p.platform)
+    if (version !== generation) {
+      q.cancel?.()
+      throw new Refusal('授权请求已取消')
+    }
     scan = { ...q, id: randomUUID(), bot: p.bot, name: p.name }
     return { id: scan.id, url: q.url, interval: q.interval, expires: q.expires }
   }
   if (method === 'cancel') {
-    if (p.id === scan?.id) scan = undefined
+    if (p.id === scan?.id) {
+      scan?.cancel?.()
+      scan = undefined
+    }
     return {}
   }
   if (method === 'poll') {
@@ -40,6 +57,7 @@ async function handle({ method, params: p = {}, cindy }) {
       scan && scan.id === p.id && scan,
       '授权请求已失效',
     )
+    if (active.platform === 'voice') return active.poll()
     const result = await channels.poll(active)
     requireValue(scan === active, '授权请求已取消')
     if (result.status === 'success') {
@@ -55,6 +73,8 @@ async function handle({ method, params: p = {}, cindy }) {
     return { status: result.status, interval: active.interval }
   }
   if (method === 'rotate') return router.rotate(p, cindy?.secrets?.app_input)
+  if (method === 'associate')
+    requireValue(['feishu', 'wecom'].includes(p.platform))
   if (method === 'associate')
     return router.associate(p, cindy?.secrets?.app_input)
   if (

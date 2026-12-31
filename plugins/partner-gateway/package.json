@@ -10,10 +10,11 @@
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "1.71.1",
-    "@wecom/aibot-node-sdk": "1.0.7",
     "@radix-ui/react-dialog": "1.1.19",
     "@radix-ui/react-switch": "1.3.3",
+    "@wecom/aibot-node-sdk": "1.0.7",
     "lucide-react": "0.468.0",
+    "node-forge": "1.7.0",
     "qrcode": "1.5.4",
     "react": "19.2.3",
     "react-dom": "19.2.3"

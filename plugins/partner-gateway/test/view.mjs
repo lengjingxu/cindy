@@ -128,6 +128,7 @@ try {
                 : [],
           more: false,
         },
+        'voice-addresses': ['192.168.0.23'],
         bots: [{ id: 'a', name: '运营伙伴' }],
         topics: [{ id: 't-1', title: '门店运营话题' }],
         runtime: { mode: window.mode || 'ask', generation: 1 },
@@ -186,6 +187,21 @@ try {
   await hostTheme.evaluate((el) => el.remove())
   await page.setViewportSize({ width: 1080, height: 740 })
   await button('取消扫码').click()
+  await button('小伴').click()
+  await page.getByLabel('本机局域网地址').selectOption('192.168.0.23')
+  await page.getByText(/附近的人都能唤醒手机/).waitFor()
+  assert.equal(await button('关联已有').count(), 0)
+  await page.screenshot({ path: out + '/voice.png', animations: 'disabled' })
+  await button('获取二维码').click()
+  await page.getByText(/小伴中长按小脸/).waitFor()
+  assert.deepEqual(
+    await page.evaluate(
+      () => window.calls.filter((x) => x.method === 'begin').at(-1).params,
+    ),
+    { platform: 'voice', host: '192.168.0.23', bot: 'a', name: '运营' },
+  )
+  await button('取消扫码').click()
+  await button('企业微信').click()
   await button('关联已有').click()
   assert.equal(await page.locator('input[type=password]').count(), 1)
   await button('取消').click()

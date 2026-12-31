@@ -1,0 +1,27 @@
+apply plugin: 'com.android.application'
+android {
+    namespace 'app.cindy.xiaoban'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'app.cindy.xiaoban'
+        minSdk 28
+        targetSdk 36
+        versionCode 1
+        versionName "1.0.0"
+        ndk { abiFilters 'arm64-v8a' }
+        testInstrumentationRunner "app.cindy.xiaoban.Probe"
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildTypes.debug.applicationIdSuffix ".debug"
+    sourceSets.androidTest.assets.srcDir rootProject.file(".deps/test")
+    sourceSets.main.assets.srcDir rootProject.file('.deps/assets')
+    androidResources { noCompress += ['zip','onnx','fst'] }
+    packaging { jniLibs { useLegacyPackaging = false } }
+}
+dependencies {
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.2.20'
+    implementation fileTree(dir: rootProject.file('.deps'), include: ['*.aar','*.jar'])
+}

@@ -52,6 +52,7 @@ async function rpc(method, params = {}) {
   })
 }
 const label = {
+  voice: '小伴',
   wecom: '企业微信',
   feishu: '飞书',
   connecting: '连接中',
@@ -131,6 +132,19 @@ function Account({ app, bots, close, saved }) {
   const [name, setName] = useState(app?.name || ''),
     [bot, setBot] = useState(app?.bot || ''),
     [platform, setPlatform] = useState(app?.platform || 'wecom')
+  const [hosts, setHosts] = useState([])
+  const [host, setHost] = useState('')
+  const voice = platform === 'voice'
+  useEffect(() => {
+    if (voice && !app)
+      rpc('voice-addresses')
+        .then((rows) => {
+          setHosts(rows)
+          setHost(rows[0] || '')
+          if (!rows.length) err('未发现可用的局域网地址')
+        })
+        .catch((e) => err(e.message))
+  }, [voice])
   const [manual, setManual] = useState(false),
     [enabled, setEnabled] = useState(app?.enabled ?? true)
   const [scan, setScan] = useState(null),
@@ -183,7 +197,7 @@ function Account({ app, bots, close, saved }) {
     lock(true)
     err('')
     try {
-      const p = { platform, name: name.trim(), bot }
+      const p = { platform, name: name.trim(), bot, ...(voice ? { host } : {}) }
       if (app && !manual) {
         await rpc('update', { ...p, id: app.id, version: app.version, enabled })
         saved(app.id)
@@ -221,18 +235,23 @@ function Account({ app, bots, close, saved }) {
         <div className="center">
           <canvas ref={canvas} aria-label="扫码授权" />
           <h3>用{label[platform]}扫码</h3>
-          <p>在手机上确认创建和关联。此二维码仅用于本次授权。</p>
+          <p>
+            {voice
+              ? '在小伴中长按小脸，选择扫码配对。二维码三分钟内有效，请勿转发。'
+              : '在手机上确认创建和关联。此二维码仅用于本次授权。'}
+          </p>
           <Button onClick={() => setScan(null)}>取消扫码</Button>
         </div>
       ) : (
         <form onSubmit={submit}>
           {!app && (
             <div className="seg">
-              {['wecom', 'feishu'].map((key) => (
+              {['wecom', 'feishu', 'voice'].map((key) => (
                 <Button
                   key={key}
                   aria-pressed={platform === key}
                   onClick={() => {
+                    setManual(false)
                     setPlatform(key)
                     err('')
                   }}
@@ -257,7 +276,7 @@ function Account({ app, bots, close, saved }) {
               </Toggle.Root>
             </div>
           )}
-          {app && (
+          {app && !voice && (
             <Button onClick={() => setManual(!manual)}>
               {manual ? '返回应用设置' : '更换密钥'}
             </Button>
@@ -306,7 +325,28 @@ function Account({ app, bots, close, saved }) {
                 </select>
               </label>
               {!bots.length && <p>请先在 Cindy 创建或启用伙伴，再刷新列表。</p>}
-              {!app && (
+              {!app && voice && (
+                <>
+                  <label>
+                    本机局域网地址
+                    <select
+                      value={host}
+                      onChange={(e) => setHost(e.target.value)}
+                    >
+                      {hosts.map((ip) => (
+                        <option key={ip}>{ip}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <p>
+                    手机和电脑需在同一局域网。获取二维码会在此地址开启加密连接，取消或超时自动关闭。配对后持续监听，断开应用可关闭。
+                  </p>
+                  <p>
+                    配对后请选择独立话题并授权。附近的人都能唤醒手机，请使用权限受限的伙伴。
+                  </p>
+                </>
+              )}
+              {!app && !voice && (
                 <>
                   <div className="seg">
                     {['扫码创建', '关联已有'].map((s, i) => (
@@ -356,7 +396,12 @@ function Account({ app, bots, close, saved }) {
             <Button onClick={close} disabled={busy}>
               取消
             </Button>
-            <button className="primary" disabled={busy || !bot || !name.trim()}>
+            <button
+              className="primary"
+              disabled={
+                busy || !bot || !name.trim() || (voice && !app && !host)
+              }
+            >
               {busy
                 ? '处理中…'
                 : app
@@ -640,9 +685,15 @@ function Config({ app, chat: c, close, saved }) {
           允许发起任务的人
           <select value={access} onChange={(e) => allow(e.target.value)}>
             <option value="off">暂停投递，仅记录</option>
-            <option value="members">指定成员</option>
+            {app.platform !== 'voice' && (
+              <option value="members">指定成员</option>
+            )}
             <option value="all">
-              {c.kind === 'dm' ? '此私聊联系人' : '群内全部成员'}
+              {app.platform === 'voice'
+                ? '能唤醒此设备的所有人'
+                : c.kind === 'dm'
+                  ? '此私聊联系人'
+                  : '群内全部成员'}
             </option>
           </select>
         </label>
@@ -761,7 +812,7 @@ function Config({ app, chat: c, close, saved }) {
                 </p>
               </section>
             )}
-            {profile && profile !== 'answer' && (
+            {app.platform !== 'voice' && profile && profile !== 'answer' && (
               <>
                 <strong>发回原聊天 · 每次限一条</strong>
                 <PermissionSwitch
@@ -822,6 +873,7 @@ function Config({ app, chat: c, close, saved }) {
               </select>
             </label>
             <p>
+              {app.platform === 'voice' && '语音唤醒无法核对说话人身份。'}
               网关只核对权限，不修改伙伴设置。伙伴或话题的权限变化后，须重新核对才能继续投递。
             </p>
             {!active && runtime?.mode === 'bypassPermissions' && (
@@ -839,7 +891,9 @@ function Config({ app, chat: c, close, saved }) {
               ? '指定的 ' + memberIds.length + ' 人'
               : c.kind === 'group'
                 ? '群内所有成员（含后续加入者）'
-                : '此私聊联系人'}
+                : app.platform === 'voice'
+                  ? '能唤醒此设备的所有人'
+                  : '此私聊联系人'}
             可持续向{app.name}关联的伙伴发起请求。暂停后尚未使用的回执立即失效。
           </p>
         )}
@@ -1045,9 +1099,9 @@ function App() {
           </div>
           <h2>连接第一个应用</h2>
           <p>
-            用飞书或企业微信扫码，给应用选择一位伙伴。
+            为飞书、企业微信或小伴选择一位伙伴。
             <br />
-            每个群聊和私聊都可以绑定独立话题。
+            每个群聊、私聊和语音设备都可以绑定独立话题。
           </p>
           <Button className="primary" onClick={() => dialog('add')}>
             添加应用
@@ -1162,9 +1216,11 @@ function App() {
               )}
             </nav>
             <p className="note">
-              {a.platform === 'wecom'
-                ? '企微仅显示已收到消息的群聊和私聊。'
-                : '飞书同步已加入的群聊，私聊在收到消息后显示。'}
+              {a.platform === 'voice'
+                ? '设备仅回传语音朗读所需的文字。同一局域网内可用。'
+                : a.platform === 'wecom'
+                  ? '企微仅显示已收到消息的群聊和私聊。'
+                  : '飞书同步已加入的群聊，私聊在收到消息后显示。'}
             </p>
           </aside>
           {c ? (
@@ -1266,6 +1322,7 @@ function App() {
                       c.kind === 'dm' &&
                       c.access === 'off' &&
                       !c.left &&
+                      a.platform !== 'voice' &&
                       !c.testing &&
                       c.topic &&
                       modes[c.mode] && (
