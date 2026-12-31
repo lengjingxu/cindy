@@ -78,6 +78,7 @@ async function processQueue() {
   }
 }
 async function ui(method, p) {
+  if (method === 'voice-addresses') return node(method)
   if (method === 'bots') return host.bots()
   if (method === 'topics') return host.topics(p.bot)
   if (method === 'view' && !(await open()))

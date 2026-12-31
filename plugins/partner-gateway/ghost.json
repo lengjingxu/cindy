@@ -3,11 +3,11 @@
   "minCindyVersion": "0.1.216",
   "id": "partner-gateway",
   "name": "伙伴网关",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "kind": "chip",
   "entry": "main.js",
   "launch": "resident",
-  "description": "连接飞书和企业微信，让每个群聊和私聊都有独立的伙伴话题。",
+  "description": "连接飞书、企业微信和小伴语音设备，让每个群聊和私聊都有独立的伙伴话题。",
   "whenToUse": "在伙伴专属话题中收到带有伙伴网关回执编号的任务，需要把本次答复、生成的图片或文档发回原会话时使用。",
   "mainView": {
     "title": "伙伴网关",
@@ -26,7 +26,7 @@
   "tools": [
     {
       "name": "reply",
-      "description": "从绑定的本机伙伴话题，把本次任务的文字结果通过飞书或企业微信机器人发到原群聊或私聊。每个回执仅可用一次，有效期一小时。会在本机保存发送记录。",
+      "description": "从绑定的本机伙伴话题，把本次任务的文字结果通过原渠道发到原聊天或语音设备朗读。每个回执仅可用一次，语音设备需要在三分钟内保持连接，其他渠道有效期一小时。会在本机保存发送记录。",
       "parameters": {
         "type": "object",
         "properties": {

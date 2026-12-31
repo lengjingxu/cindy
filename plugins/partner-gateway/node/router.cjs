@@ -43,7 +43,10 @@ class Router {
     for (const c of this.data.chats)
       for (const m of c.messages) {
         if (['dispatching', 'sending'].includes(m.status)) m.status = 'unknown'
-        if (m.testVersion && ['queued', 'waiting'].includes(m.status))
+        if (
+          (m.testVersion || this.app(c.app).platform === 'voice') &&
+          ['queued', 'waiting'].includes(m.status)
+        )
           m.status = 'revoked'
       }
     this.expireGrants()
@@ -105,7 +108,7 @@ class Router {
   }
   associate({ platform, name, external, bot }, secret) {
     requireValue(
-      ['feishu', 'wecom'].includes(platform) &&
+      ['feishu', 'wecom', 'voice'].includes(platform) &&
         identifier(external) &&
         identifier(bot) &&
         secret?.trim() &&
@@ -127,7 +130,15 @@ class Router {
       version: 1,
     }
     this.data.apps.push(app)
-    this.save()
+    if (platform === 'voice')
+      this.discover(app, 'dm', external, name.trim().slice(0, 60))
+    try {
+      this.save()
+    } catch (err) {
+      this.data.apps.pop()
+      if (platform === 'voice') this.data.chats.pop()
+      throw err
+    }
     this.start(app)
     return { id: app.id }
   }
@@ -141,7 +152,7 @@ class Router {
       (...args) => {
         if (!active()) return
         try {
-          fn(...args)
+          return fn(...args)
         } catch {
           this.stop(a.id)
           this.notify()
@@ -155,6 +166,15 @@ class Router {
           void this.sync({ id: a.id })
       }),
       receive: guard((m) => this.receive(a, m)),
+      cancel: guard((m) => {
+        if (
+          a.platform === 'voice' &&
+          ['queued', 'dispatching', 'waiting'].includes(m.status)
+        ) {
+          m.status = 'revoked'
+          this.save()
+        }
+      }),
       join: guard((chat, name) => {
         if (identifier(chat)) {
           this.discover(a, 'group', chat, name)
@@ -229,7 +249,10 @@ class Router {
   }
   rotate({ id, version }, secret) {
     const a = this.app(id)
-    requireValue(a.version === version && secret?.trim(), '密钥或版本无效')
+    requireValue(
+      a.platform !== 'voice' && a.version === version && secret?.trim(),
+      '密钥或版本无效',
+    )
     for (const c of this.data.chats) if (c.app === id) this.pause(c)
     a.secret = secret.trim()
     a.version++
@@ -345,6 +368,10 @@ class Router {
         throw new Refusal('项目目录需要是本机已有的绝对路径')
       }
     }
+    requireValue(
+      a.platform !== 'voice' || (!files && !images && access !== 'members'),
+      '语音设备仅支持文字回传，无法验证说话人身份',
+    )
     const active = access !== 'off'
     if (active) {
       const error = validateGrant(grant, mode, dir, images, files)
@@ -425,13 +452,15 @@ class Router {
     })
     this.trim(c)
     this.save()
+    if (a.platform === 'voice') return c.messages.at(-1)
   }
   testReply({ id, version, bot, topic, mode, sender, time }) {
     const c = this.chat(id)
     const a = this.app(c.app)
     const last = c.messages.at(-1)
     requireValue(
-      c.kind === 'dm' &&
+      a.platform !== 'voice' &&
+        c.kind === 'dm' &&
         !c.left &&
         c.access === 'off' &&
         a.enabled &&
@@ -597,7 +626,7 @@ class Router {
     try {
       if (file) await live.client.file(c.chat, image, valid)
       else if (image) await live.client.image(c.chat, image, valid)
-      else await live.client.reply(c.chat, p.text, valid)
+      else await live.client.reply(c.chat, p.text, valid, m.receipt)
     } catch {
       m.status = 'unknown'
       this.save()

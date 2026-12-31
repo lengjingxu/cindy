@@ -335,6 +335,11 @@ module.exports = {
   poll,
   fromWecom,
   fromFeishu,
-  connect: (app, events) =>
-    app.platform === 'wecom' ? weCom(app, events) : feishu(app, events),
+  connect(app, events) {
+    if (app.platform === 'voice')
+      return require('./voice.cjs').connect(app, events)
+    if (app.platform === 'feishu') return feishu(app, events)
+    if (app.platform === 'wecom') return weCom(app, events)
+    throw Error('Unknown platform')
+  },
 }
