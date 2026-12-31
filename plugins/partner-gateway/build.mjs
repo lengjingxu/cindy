@@ -17,7 +17,7 @@ const common = {
   },
 }
 await Promise.all([
-  ...['ghost.json', 'index.html', 'style.css'].map((file) =>
+  ...['ghost.json', 'index.html', 'pair.html', 'style.css'].map((file) =>
     copyFile(file, 'dist/' + file),
   ),
   build({

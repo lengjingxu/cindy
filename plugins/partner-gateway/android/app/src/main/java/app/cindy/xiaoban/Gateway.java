@@ -51,7 +51,7 @@ final class Gateway {
     return g.generateKey();
   }
 
-  static void pair(Context ctx, String qr) throws Exception {
+  static String[] validate(String qr) throws Problem {
     String[] p = qr.split(":", -1);
     if (!Relay.valid(p)) {
       if (p.length != 6
@@ -61,12 +61,17 @@ final class Gateway {
           || p[2].split("\\.", -1).length != 4
           || !p[3].matches("[0-9]{1,5}")
           || !p[4].matches("[0-9a-f]{64}")
-          || !p[5].matches("[0-9a-f]{48}")) throw new Problem("请扫描伙伴网关的小伴配对码");
+          || !p[5].matches("[0-9a-f]{48}")) throw new Problem("请使用伙伴网关生成的小伴配对码");
       if (Integer.parseInt(p[3]) < 1 || Integer.parseInt(p[3]) > 65535) throw new Problem("端口无效");
       for (String octet : p[2].split("\\."))
         if (!octet.matches("0|[1-9][0-9]{0,2}") || Integer.parseInt(octet) > 255)
           throw new Problem("地址无效");
     }
+    return p;
+  }
+
+  static void pair(Context ctx, String qr) throws Exception {
+    String[] p = validate(qr);
     Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
     cipher.init(Cipher.ENCRYPT_MODE, deviceKey());
     String token = new Gateway().request(p, "/pair", new JSONObject()).getString("token");

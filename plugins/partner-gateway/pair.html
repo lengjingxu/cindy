@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>连接小伴</title>
+<style>
+:root{color-scheme:light dark}
+*{box-sizing:border-box}
+body{margin:0;padding:14px;font:14px/1.5 var(--font-sans,system-ui);background:var(--color-background-primary,Canvas);color:var(--color-text-primary,CanvasText);text-align:center}
+h1{font-size:16px;margin:0;font-weight:600;overflow-wrap:anywhere}
+p{margin:5px 0;font-size:13px;overflow-wrap:anywhere;color:var(--color-text-secondary,GrayText)}
+canvas{display:block;margin:12px auto;max-width:100%;height:auto;image-rendering:pixelated}
+code{display:inline-block;font:600 clamp(14px,4.4vw,19px)/1.8 ui-monospace,monospace;user-select:all;overflow-wrap:anywhere}
+button{background:var(--color-background-secondary,ButtonFace);border:1px solid var(--color-border-primary,GrayText);color:inherit;font:inherit;min-height:44px;margin:4px;padding:6px 13px;border-radius:8px;cursor:pointer}
+button:active{opacity:.72}
+[hidden]{display:none}
+</style>
+<body>
+<h1 id="title">连接小伴</h1>
+<p id="where"></p>
+<section id="ticket" hidden>
+<canvas id="qr" role="img" aria-label="用小伴扫描此二维码"></canvas>
+<code id="code"></code>
+<p id="time"></p>
+<button id="copy">复制配对码</button>
+</section>
+<p id="notice" role="status">正在连接伙伴网关…</p>
+<button id="renew" hidden>获取新配对码</button>
+<p>长按小脸，选择扫码或输入配对码。限用一次，请勿转发。</p>
+</body>
+<script type="module">
+const el=id=>document.getElementById(id)
+let timer, session, current
+function expire(){
+  clearInterval(timer)
+  current=undefined
+  el('code').textContent=''
+  el('qr').width=0
+  el('ticket').hidden=true
+  el('notice').textContent='本次配对码已到期。已配对的设备无需重复操作。'
+  el('renew').hidden=false
+}
+function render(result){
+  const data=result._meta?.pair
+  if(!data)throw Error('未收到配对信息')
+  session={name:data.name,bot:data.bot}
+  el('title').textContent=data.name+' · '+data.partner
+  el('where').textContent=data.domain
+  clearInterval(timer)
+  if(data.expires<=Date.now())return expire()
+  const side=Math.sqrt(data.modules.length)
+  if(!Number.isInteger(side)||side<21||side>177||!/^[01]+$/.test(data.modules))throw Error('配对图无效')
+  const canvas=el('qr')
+  canvas.width=canvas.height=(side+8)*4
+  const pen=canvas.getContext('2d')
+  pen.fillStyle='white'
+  pen.fillRect(0,0,canvas.width,canvas.height)
+  pen.fillStyle='black'
+  for(let i=0;i<data.modules.length;i++)if(data.modules[i]==='1')pen.fillRect(((i%side)+4)*4,(Math.floor(i/side)+4)*4,4,4)
+  el('code').textContent=data.manualCode
+  current=data
+  el('copy').textContent='复制配对码'
+  el('ticket').hidden=false
+  el('renew').hidden=true
+  el('notice').textContent='配对后默认暂停，需在电脑上授权。'
+  const tick=()=>{
+    const sec=Math.ceil((data.expires-Date.now())/1000)
+    if(sec<=0)return expire()
+    el('time').textContent='剩余 '+Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0')
+  }
+  timer=setInterval(tick,1000)
+  tick()
+}
+el('copy').onclick=async()=>{
+  if(!current||current.expires<=Date.now())return expire()
+  try{await navigator.clipboard.writeText(current.manualCode);el('copy').textContent='已复制'}
+  catch{el('notice').textContent='未能写入剪贴板，请长按上方配对码复制。'}
+}
+async function start(App){
+  const app=new App({name:'小伴配对',version:'1.0.0'},{},{autoResize:true})
+  app.ontoolresult=r=>{try{render(r)}catch{el('notice').textContent='请重新打开配对卡。'}}
+  app.onteardown=async()=>{clearInterval(timer);current=undefined;return {}}
+  el('renew').onclick=async()=>{
+    if(!session||el('renew').disabled)return
+    el('renew').disabled=true
+    el('notice').textContent='正在连接伙伴网关…'
+    try{
+      const result=await app.callServerTool({name:'refresh_xiaoban',arguments:session})
+      if(result.isError)throw Error()
+      render(result)
+    } catch{el('notice').textContent='刷新失败，请确认电脑在线并重试。'}
+    finally{el('renew').disabled=false}
+  }
+  await app.connect()
+}
+import('@modelcontextprotocol/ext-apps').then(({App})=>start(App)).catch(()=>{el('notice').textContent='无法连接 Cindy，请重新打开配对卡。'})
+</script>
+</html>

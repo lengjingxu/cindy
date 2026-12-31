@@ -2,12 +2,18 @@ apply plugin: 'com.android.application'
 android {
     namespace 'app.cindy.xiaoban'
     compileSdk 36
+    buildFeatures { buildConfig true }
+    def relayHost = System.getenv('XIAOBAN_RELAY_HOST') ?: ''
+    if (relayHost && !(relayHost ==~ /(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}/)) {
+        throw new GradleException('Invalid companion relay domain')
+    }
     defaultConfig {
+        buildConfigField 'String', 'RELAY_HOST', '"' + relayHost + '"'
         applicationId 'app.cindy.xiaoban'
         minSdk 28
         targetSdk 36
-        versionCode 2
-        versionName "1.1.0"
+        versionCode 3
+        versionName "1.2.0"
         ndk { abiFilters 'arm64-v8a' }
         testInstrumentationRunner "app.cindy.xiaoban.Probe"
     }

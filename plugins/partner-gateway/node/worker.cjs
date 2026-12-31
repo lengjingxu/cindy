@@ -7,6 +7,7 @@ const output = (data) =>
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...data }) + '\n')
 const transfers = new (require('./images.cjs').Transfers)()
 const voice = require('./voice.cjs')
+let activeInvite
 let seed,
   router,
   scan,
@@ -38,6 +39,49 @@ async function handle({ method, params: p = {}, cindy }) {
     if (operation === 'part') return transfers.part(p, kind)
     return router.reply(p, transfers.take(p, kind))
   }
+  if (method === 'device-invite') {
+    const owner = JSON.stringify([p.session, p.bot, p.name])
+    if (activeInvite) {
+      requireValue(
+        activeInvite.owner === owner,
+        '另一张配对卡正在使用，请在到期后重试',
+      )
+      return activeInvite.result
+    }
+    const state = { owner }
+    activeInvite = state
+    state.result = (async () => {
+      const q = await voice.begin(
+        { ...p, platform: 'voice', transport: 'relay' },
+        router,
+        seed,
+      )
+      try {
+        const code = require('qrcode').create(q.url, {
+          errorCorrectionLevel: 'M',
+        }).modules
+        const ticket = {
+          manualCode: q.manualCode,
+          modules: Array.from(code.data).join(''),
+          expires: q.expires,
+        }
+        const drop = () => {
+          if (activeInvite === state) activeInvite = undefined
+        }
+        setTimeout(drop, Math.max(0, q.expires - Date.now())).unref()
+        return ticket
+      } catch (e) {
+        q.cancel()
+        throw e
+      }
+    })()
+    try {
+      return await state.result
+    } catch (e) {
+      if (activeInvite === state) activeInvite = undefined
+      throw e
+    }
+  }
   if (method === 'begin') {
     const version = ++generation
     scan?.cancel?.()
@@ -51,7 +95,13 @@ async function handle({ method, params: p = {}, cindy }) {
       throw new Refusal('授权请求已取消')
     }
     scan = { ...q, id: randomUUID(), bot: p.bot, name: p.name }
-    return { id: scan.id, url: q.url, interval: q.interval, expires: q.expires }
+    return {
+      id: scan.id,
+      url: q.url,
+      interval: q.interval,
+      expires: q.expires,
+      manualCode: q.manualCode,
+    }
   }
   if (method === 'cancel') {
     if (p.id === scan?.id) {
@@ -65,7 +115,11 @@ async function handle({ method, params: p = {}, cindy }) {
       scan && scan.id === p.id && scan,
       '授权请求已失效',
     )
-    if (active.platform === 'voice') return active.poll()
+    if (active.platform === 'voice') {
+      const result = active.poll()
+      if (result.status !== 'pending') scan = undefined
+      return result
+    }
     const result = await channels.poll(active)
     requireValue(scan === active, '授权请求已取消')
     if (result.status === 'success') {

@@ -19,6 +19,13 @@ try {
   })
   await page.addInitScript(() => {
     window.calls = []
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        writeText: async (value) => {
+          window.copied = value
+        },
+      },
+    })
     const ch = new BroadcastChannel('gateway-v1')
     const app = {
       id: '1',
@@ -136,6 +143,9 @@ try {
           id: 'qr',
           interval: 6,
           url: 'https://work.weixin.qq.com/ai/qr',
+          ...(params.transport === 'relay'
+            ? { manualCode: 'TEST-C0DE-0000-0000-0000' }
+            : {}),
         },
         config: { id: chat.id },
       }
@@ -194,6 +204,11 @@ try {
   await page.screenshot({ path: out + '/voice.png', animations: 'disabled' })
   await button('获取二维码').click()
   await page.getByText(/小伴中长按小脸/).waitFor()
+  await button('复制完整配对信息').click()
+  assert.equal(
+    await page.evaluate(() => window.copied),
+    'https://work.weixin.qq.com/ai/qr',
+  )
   assert.deepEqual(
     await page.evaluate(
       () => window.calls.filter((x) => x.method === 'begin').at(-1).params,
@@ -221,6 +236,23 @@ try {
   )
   await button('获取二维码').click()
   await page.getByText(/小伴中长按小脸/).waitFor()
+  const code = page.getByLabel('手动配对码')
+  await code.waitFor()
+  assert.equal(await code.textContent(), 'TEST-C0DE-0000-0000-0000')
+  assert.ok(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth))
+  await page.screenshot({ path: out + '/manual.png', animations: 'disabled' })
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await page.screenshot({
+    path: out + '/manual-dark.png',
+    animations: 'disabled',
+  })
+  await page.emulateMedia({ colorScheme: 'light' })
+  await button('复制配对码').click()
+  await button('已复制').waitFor()
+  assert.equal(
+    await page.evaluate(() => window.copied),
+    await code.textContent(),
+  )
   assert.deepEqual(
     await page.evaluate(
       () => window.calls.filter((x) => x.method === 'begin').at(-1).params,
@@ -394,6 +426,71 @@ try {
       },
     ],
   )
+  // Simulate the host SDK envelope; the card only receives the user's private metadata.
+  const card = await browser.newPage({ viewport: { width: 320, height: 610 } })
+  card.on('pageerror', (error) => errors.push(error.message))
+  card.setDefaultTimeout(4500)
+  await card.route('https://test.local/pair.html', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: readFileSync('dist/pair.html', 'utf8').replace(
+        "import('@modelcontextprotocol/ext-apps')",
+        'Promise.resolve({App:window.TestApp})',
+      ),
+    }),
+  )
+  await card.addInitScript(() => {
+    const result = () => ({
+      _meta: {
+        pair: {
+          name: '小伴',
+          partner: '工程伙伴',
+          bot: 'a',
+          domain: 'devices.example.com',
+          modules: '01'.repeat(220) + '1',
+          manualCode: 'TEST-C0DE-0000-0000-0000',
+          expires: Date.now() + 180000,
+        },
+      },
+    })
+    window.TestApp = class {
+      async connect() {
+        window.app = this
+        this.ontoolresult(result())
+      }
+      async callServerTool(args) {
+        window.renewCall = args
+        return result()
+      }
+    }
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (value) => (window.clip = value) },
+    })
+  })
+  await card.goto('https://test.local/pair.html')
+  await card.getByText('TEST-C0DE-0000-0000-0000').waitFor()
+  await card.getByText('复制配对码').click()
+  assert.equal(
+    await card.evaluate(() => window.clip),
+    'TEST-C0DE-0000-0000-0000',
+  )
+  assert.ok(
+    await card.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  )
+  await card.evaluate(() =>
+    window.app.ontoolresult({
+      _meta: { pair: { bot: 'a', name: '小伴', expires: 1 } },
+    }),
+  )
+  await card.getByText('获取新配对码').click()
+  assert.equal(
+    await card.evaluate(() => window.renewCall.name),
+    'refresh_xiaoban',
+  )
+  await card.getByText('TEST-C0DE-0000-0000-0000').waitFor()
+  await card.close()
   assert.deepEqual(errors, [])
   console.log(
     'Passed desktop and 320px dark: setup, QR, manual, chat policy, history, navigation',
