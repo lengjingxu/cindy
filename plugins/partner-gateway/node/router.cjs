@@ -93,7 +93,7 @@ class Router {
       status: guard((s) => {
         live.status = s
         this.notify()
-        if (s === 'online' && a.platform === 'feishu') void this.sync(a.id)
+        if (s === 'online' && a.platform === 'feishu') void this.sync({ id: a.id })
       }),
       receive: guard((m) => this.receive(a, m)),
       join: guard((chat, name) => {
@@ -120,7 +120,7 @@ class Router {
       }),
     )
   }
-  async sync(id) {
+  async sync({ id }) {
     const live = requireValue(this.live.get(id), '应用未连接')
     const app = this.app(id)
     requireValue(live.client.groups, '企微仅显示收到消息的会话')
