@@ -538,6 +538,24 @@ class Router {
     m.status = 'dispatching'
     this.save()
     if (m.testVersion) return { receipt, topic, testReply: true }
+    // A follow-up can refer to a short answer not present in the agent's history.
+    // Only the immediately preceding pair on this device and grant is eligible.
+    const previous = c.messages.at(-2)
+    const question = c.messages.at(-3)
+    const followUp =
+      a.platform === 'voice' &&
+      c.messages.at(-1) === m &&
+      previous?.voiceSource &&
+      previous.status === 'sent' &&
+      previous.grantVersion === c.version &&
+      question?.grantVersion === c.version &&
+      question.status === 'done' &&
+      question.sender === m.sender &&
+      m.time >= previous.time &&
+      m.time - previous.time <= 180000 &&
+      /^(?:再|继续|刚才|刚刚|然后|那|这个|上一个|为什么|怎么|换一个|详细|展开)/.test(
+        m.text,
+      )
     return {
       receipt,
       topic,
@@ -550,6 +568,9 @@ class Router {
       kind: c.kind,
       sender: m.sender,
       text: m.text,
+      ...(followUp
+        ? { previousVoice: { question: question.text, answer: previous.text } }
+        : {}),
     }
   }
   record({ receipt, status }) {
@@ -639,6 +660,9 @@ class Router {
       text: file ? '[文件] result.' + image.format : image ? '[图片]' : p.text,
       grantVersion: m.grantVersion,
       status: 'sent',
+      ...(a.platform === 'voice' && ['local', 'oneshot'].includes(p.voiceSource)
+        ? { voiceSource: p.voiceSource }
+        : {}),
     })
     this.trim(c)
     this.save()
