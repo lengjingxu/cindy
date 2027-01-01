@@ -3,7 +3,7 @@
   "minCindyVersion": "0.1.216",
   "id": "partner-gateway",
   "name": "伙伴网关",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "kind": "chip",
   "entry": "main.js",
   "launch": "resident",
@@ -17,6 +17,7 @@
   "settingsHtml": "index.html",
   "settingsHeight": 620,
   "sessionContext": true,
+  "cindy": { "text": ["oneshot"] },
   "agent": {
     "hostTools": ["history", "handoff", "control"]
   },

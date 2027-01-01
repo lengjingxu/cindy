@@ -1,5 +1,6 @@
 import { directory, VerificationUnavailable } from './host.js'
 import rules from './grants.cjs'
+import { voiceTurn, smallTalk } from './voice-turn.js'
 const channel = new BroadcastChannel('gateway-v1')
 const host = directory((...args) => cindy.host.call(...args))
 async function node(method, params = {}) {
@@ -41,6 +42,26 @@ async function open(initialize = false) {
     opening = undefined
   }
 }
+async function answerVoice(job, turn) {
+  const { receipt, topic: session } = job
+  try {
+    let text = turn.reply
+    if (turn.chat) {
+      text = await smallTalk((request) => cindy.send(request), job.text)
+      // The grant or the host's topic permissions may have changed during inference.
+      const target = await node('check', { receipt, session })
+      await verifyReply(target, receipt)
+    }
+    await node('reply', {
+      receipt,
+      session,
+      text,
+      voiceSource: turn.chat ? 'oneshot' : 'local',
+    })
+  } catch {
+    await node('record', { receipt, status: 'unknown' })
+  }
+}
 async function processQueue() {
   if (!ready) return
   dirty = true
@@ -63,6 +84,19 @@ async function processQueue() {
         continue
       }
       const job = await node('claim', next)
+      if (job.platform === 'voice' && job.grant) {
+        const turn = voiceTurn(job.text, new Date(), job.grant.actions)
+        if (turn) {
+          // A model call must not block dispatch to other devices or IM conversations.
+          void answerVoice(job, turn).catch(() =>
+            channel.postMessage({
+              changed: true,
+              error: '无法确认小伴回复状态',
+            }),
+          )
+          continue
+        }
+      }
       let status = 'waiting'
       try {
         await host.send(job)
